@@ -1,5 +1,5 @@
 [package]
-name = "yaw-world-protocol"
+name = "protocol"
 version = "0.1.0"
 edition = "2021"
 # crypto.rs uses `repeat_n`, `div_ceil`, `is_multiple_of` and `as_chunks_mut`.

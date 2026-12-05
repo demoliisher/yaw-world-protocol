@@ -7,11 +7,11 @@
 //! The fixture is the reference device and a logged-in session, the same one
 //! `core/src/api/headers.rs` uses.
 
-use yaw_world_protocol::api::{
+use protocol::api::{
     self, endpoints, ApiResult, CallRequest, Endpoint, HomeSidError,
 };
-use yaw_world_protocol::http::{HttpClient, HttpError, HttpRequest, HttpResponse};
-use yaw_world_protocol::session::{DeviceProfile, Session};
+use protocol::http::{HttpClient, HttpError, HttpRequest, HttpResponse};
+use protocol::session::{DeviceProfile, Session};
 use serde_json::Value;
 use std::cell::RefCell;
 
