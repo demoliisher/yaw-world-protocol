@@ -424,6 +424,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "protocol"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "base64 0.22.1",
+ "flate2",
+ "jni",
+ "md5",
+ "rand",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha2",
+ "unicode-normalization",
+ "ureq",
+ "yaw-world-running-simulator",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -947,25 +966,6 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
-
-[[package]]
-name = "yaw-world-protocol"
-version = "0.1.0"
-dependencies = [
- "aes",
- "base64 0.22.1",
- "flate2",
- "jni",
- "md5",
- "rand",
- "rsa",
- "serde",
- "serde_json",
- "sha2",
- "unicode-normalization",
- "ureq",
- "yaw-world-running-simulator",
-]
 
 [[package]]
 name = "yaw-world-running-simulator"
