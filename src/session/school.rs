@@ -1,0 +1,577 @@
+//! The school mod: download, parse, and the attributes a signed-in session carries for its campus.
+//!
+//! A mod is one JSON document per campus, published by `yaw-world-school-modules` over jsDelivr
+//! and fetched through [`crate::source::fetch_text`] (the 45 s CDN budget, the CDN `User-Agent`).
+//! Parsed, it is the run's whole plan: per-sex policy, the fence, the road features, and the
+//! `validTime` window the submission chain judges admission by. The client caches the document
+//! text per campus hash and calls the two entries here — **download** when it has no usable copy,
+//! **parse** when it does — and then reads the parsed attributes off the answer. No catalog, no
+//! second source of truth: the manifest URL and the file URL are computed from the school string
+//! by one rule each, and both live in this module.
+//!
+//! ## Two keys, spelled out once
+//!
+//! The mod's file name hashes the school string **verbatim** (SHA-256, first seven hex chars, no
+//! normalization) — the mods repository's own rule. The client's run-area / road-overlay caches
+//! key on the *folded* digest ([`crate::data::school_key::digest_of`]). They are different keys
+//! for different stores and must not be confused; the only place the raw hash is computed is
+//! [`mod_hash`], and everything else derives from it.
+//!
+//! ## No state in this module
+//!
+//! Downloads and parsing are pure functions over their inputs: a caller holds the parsed answer
+//! as long as it wants (the Android client keeps it on the session object), and a re-parse costs
+//! nothing but the CPU. The one thing that would want a cache — the manifest — is fetched fresh
+//! on every download that needs it; jsDelivr serves it from edge caches and the caller is the
+//! one that knows when its copy went stale.
+
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+use crate::http::HttpClient;
+use crate::source::{fetch_text, CDN_USER_AGENT};
+
+/// The mods manifest: `{"<hash7>": ["<ref1>", …]}`, the last ref serving the default version.
+pub const MANIFEST_URL: &str =
+    "https://cdn.jsdelivr.net/gh/demoliisher/yaw-world-school-modules@main/manifest.json";
+
+/// The mods repository the files live in; a file URL is built from a ref of it.
+const MODS_REPO: &str = "https://cdn.jsdelivr.net/gh/demoliisher/yaw-world-school-modules";
+
+/// The hash length the mods repository pins: seven lowercase hex characters.
+pub const HASH_CHARS: usize = 7;
+
+/// The mod's file hash: SHA-256 (lowercase hex) of the school string **verbatim** — no
+/// normalization — cut to [`HASH_CHARS`]. See the module docs for why this is not
+/// [`crate::data::school_key::digest_of`].
+pub fn mod_hash(school: &str) -> String {
+    crate::api::crypto::sha256_hex(school.as_bytes()).chars().take(HASH_CHARS).collect()
+}
+
+/// One fetched ref step: the manifest lookup and the file download behind one call.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ModDownload {
+    /// The file hash that was looked up ([`mod_hash`] of the school string).
+    pub hash: String,
+    /// The ref the file was fetched at: the caller's choice, or the manifest's **last** entry
+    /// for the hash when none was given — the newest version, per the manifest's convention.
+    pub r#ref: String,
+    /// The mod document text, verbatim as the CDN served it (the caller caches this).
+    pub text: String,
+    /// The parsed attributes — **download reads for you**: the caller that downloads never has
+    /// to make a second parse call.
+    pub doc: SchoolModDoc,
+}
+
+/// Why a download or manifest check produced nothing. Every variant is a sentence a screen can show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub enum ModError {
+    /// The school string was blank: no hash can be computed, no lookup can run.
+    NoSchool,
+    /// The manifest answered but listed no refs for this school: a configuration gap in the
+    /// mods repository, not a network failure.
+    NotPublished { hash: String },
+    /// The manifest itself failed to arrive or parse.
+    Manifest(String),
+    /// The file download failed.
+    Download(String),
+    /// The file arrived but is not a usable mod; the message names the missing section.
+    Parse(String),
+}
+
+impl std::fmt::Display for ModError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ModError::NoSchool => write!(f, "no school name to look up"),
+            ModError::NotPublished { hash } => write!(f, "no published mod for {hash}"),
+            ModError::Manifest(cause) => write!(f, "mods manifest: {cause}"),
+            ModError::Download(cause) => write!(f, "mod download: {cause}"),
+            ModError::Parse(cause) => write!(f, "{cause}"),
+        }
+    }
+}
+
+/// Manifest check: the ref list one school's manifest entry carries, document order (oldest
+/// first, **newest last**). The client shows this list for ref switching and decides itself
+/// whether a download is needed at all.
+pub fn manifest_refs(
+    client: &dyn HttpClient,
+    school: &str,
+    budget: Duration,
+) -> Result<(String, Vec<String>), ModError> {
+    let hash = mod_hash(school);
+    if hash.is_empty() {
+        // sha256_hex of any byte string is 64 chars, so this branch is unreachable today; it is
+        // the loud version of "the hash rule changed" rather than a silent 7-char filename.
+        return Err(ModError::NoSchool);
+    }
+    let manifest = fetch_text(
+        client,
+        &crate::http::HttpRequest::get(MANIFEST_URL)
+            .timeout(budget)
+            .header("Accept", "application/json")
+            .header("User-Agent", CDN_USER_AGENT),
+    )
+    .map_err(|error| ModError::Manifest(error.to_string()))?;
+    let refs = parse_manifest_refs(&manifest, &hash).map_err(ModError::Manifest)?;
+    if refs.is_empty() {
+        return Err(ModError::NotPublished { hash });
+    }
+    Ok((hash, refs))
+}
+
+/// Download: the mod file at `at_ref` (the caller's pick, e.g. a switch the runner made), or at the
+/// manifest's newest ref when none was given. **Download reads for you** — the answer carries
+/// the parsed attributes next to the verbatim text, so a client that downloads never parses
+/// again. Whether this runs at all is the client's call: a caller holding a usable cached copy
+/// calls [`parse_mod`] on it and never touches the network.
+///
+/// `budget` applies to **each** GET (manifest + file), not to their sum: a caller watching a
+/// wall clock holds the deadline itself, and splitting one budget across two FFI-visible calls
+/// would silently halve it.
+pub fn download_mod(
+    client: &dyn HttpClient,
+    school: &str,
+    budget: Duration,
+    at_ref: Option<&str>,
+) -> Result<ModDownload, ModError> {
+    let (hash, r#ref) = match at_ref.filter(|r| !r.is_empty()) {
+        Some(chosen) => (mod_hash(school), chosen.to_string()),
+        None => {
+            let (hash, mut refs) = manifest_refs(client, school, budget)?;
+            let last = refs.pop().unwrap_or_default();
+            (hash, last)
+        }
+    };
+    if hash.is_empty() {
+        return Err(ModError::NoSchool);
+    }
+    let url = format!("{MODS_REPO}@{ref}/collected/{hash}.json");
+    let text = fetch_text(
+        client,
+        &crate::http::HttpRequest::get(&url)
+            .timeout(budget)
+            .header("Accept", "application/json")
+            .header("User-Agent", CDN_USER_AGENT),
+    )
+    .map_err(|error| ModError::Download(error.to_string()))?;
+    let doc = parse_mod(&text).map_err(ModError::Parse)?;
+    Ok(ModDownload {
+        hash,
+        r#ref,
+        text,
+        doc,
+    })
+}
+
+/// The ref list one manifest entry carries, in document order (newest last). An absent entry is
+/// an empty list — the caller decides what "not published" means for it.
+fn parse_manifest_refs(manifest: &str, hash: &str) -> Result<Vec<String>, String> {
+    let root: serde_json::Value = serde_json::from_str(manifest).map_err(|e| e.to_string())?;
+    let obj = root
+        .as_object()
+        .ok_or_else(|| "manifest is not a JSON object".to_string())?;
+    let empty = Vec::new();
+    let refs = obj
+        .get(hash)
+        .and_then(serde_json::Value::as_array)
+        .unwrap_or(&empty);
+    Ok(refs
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_string)
+        .collect())
+}
+
+// ---- the parsed attributes ---------------------------------------------------------------------
+
+/// The per-sex rule values the record page judges a preview against, read out of the mod's
+/// `policy[sex]` (a two-element array indexed by the server's sex value).
+///
+/// Units are the rule's own: `speed_top` / `speed_bottom` are **min/km** floats (`speed_top` the
+/// fastest allowed), `step_top` / `step_bottom` are **steps per minute** (no conversion applies —
+/// core's segment judgement divides summed 10-second rows by elapsed minutes). A field the rule
+/// does not carry reads `0`, which the callers treat as "no threshold to fail on".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RuleBand {
+    pub speed_top: f64,
+    pub speed_bottom: f64,
+    pub step_top: i32,
+    pub step_bottom: f64,
+    /// `minRunTime`, seconds: the shortest scored run.
+    pub min_run_time: i32,
+    /// `dayGoal`, metres: the daily scored-run cap.
+    pub day_goal: f64,
+    /// The scored-run window's first day through its deadline (`validDate`), verbatim
+    /// `{"start","end"}` date strings in the `validTime` shape. `None` when the mod predates
+    /// the field. The deadline is the semester `endDate`'s calendar day — the server's
+    /// 23:59:59 truncation is a storage detail, not part of the value.
+    pub valid_date: Option<ValidDateSpan>,
+}
+
+/// One `validTime` window as the rule sends it: `{"start":"06:00:00","end":"21:00:00"}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidTimeSpan {
+    pub start: String,
+    pub end: String,
+}
+
+/// The scored-run season window (`validDate`): same `{"start","end"}` shape as a
+/// [`ValidTimeSpan`], but date strings (`"2026-09-15"`) instead of clock times.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidDateSpan {
+    pub start: String,
+    pub end: String,
+}
+
+/// The parsed mod: the attributes a session reads off its campus.
+///
+/// Built by [`parse_mod`] from the document text, so a client can re-parse a cached copy at any
+/// time and a failed parse names the section that was missing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchoolModDoc {
+    /// The mod's `meta.school` — the campus label, and the string the file hash was
+    /// computed over.
+    pub school: String,
+    /// Both sexes' bands, in the mod's own units, **indexed by the server's `sex` value**:
+    /// index 0 is sex 0 (female), index 1 is sex 1 (male).
+    pub policy: [RuleBand; 2],
+    /// The `validTime` spans, verbatim `{"start","end"}` pairs, in document order. The
+    /// submission chain resolves them onto a concrete Beijing day (`ValidWindow::of_day`).
+    pub valid_time: Vec<ValidTimeSpan>,
+    /// Fence points, `[lat, lng]` GCJ-02, in document order.
+    pub fence_points: Vec<(f64, f64)>,
+    /// The `roads` segment, verbatim — the overlay's FeatureCollection and the sim's plan share
+    /// one body, so neither can drift from the other.
+    pub roads: serde_json::Value,
+    /// `meta.updatedAt` when the mod carries one.
+    pub updated_at: Option<String>,
+}
+
+/// Why a document is not a usable mod: the missing section's own name.
+pub fn parse_mod(text: &str) -> Result<SchoolModDoc, String> {
+    let root: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("mod is not valid JSON: {e}"))?;
+    let obj = root.as_object().ok_or("mod is not a JSON object")?;
+
+    let school = obj
+        .get("meta")
+        .and_then(|meta| meta.get("school"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if school.is_empty() {
+        return Err("mod is missing meta.school".to_string());
+    }
+
+    let policy = obj
+        .get("policy")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("mod is missing policy")?;
+    if policy.len() != 2 {
+        return Err(format!("mod policy must have two elements (index = the server's sex value), got {}", policy.len()));
+    }
+    // Both slots carry the same campus-level fields (`validTime` among them, a per-campus
+    // config, not per-sex), so either element is a valid read.
+    let parsed: Vec<RuleBand> = policy
+        .iter()
+        .enumerate()
+        .map(|(sex, value)| rule_band(Some(value), sex))
+        .collect::<Result<_, _>>()?;
+    let valid_time: Vec<ValidTimeSpan> = policy
+        .first()
+        .and_then(|r| r.get("validTime"))
+        .and_then(serde_json::Value::as_array)
+        .map(|spans| {
+            spans
+                .iter()
+                .filter_map(|span| {
+                    let start = span.get("start")?.as_str()?.to_string();
+                    let end = span.get("end")?.as_str()?.to_string();
+                    Some(ValidTimeSpan { start, end })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let fence = obj
+        .get("fence")
+        .and_then(serde_json::Value::as_object)
+        .ok_or("mod is missing fence")?;
+    let points = fence
+        .get("points")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("fence is missing points")?;
+    let mut fence_points = Vec::with_capacity(points.len());
+    for point in points {
+        let pair = point.as_array().filter(|a| a.len() >= 2).ok_or("fence vertex is not a coordinate pair")?;
+        let lat = pair[0].as_f64().ok_or("fence vertex is not a number")?;
+        let lng = pair[1].as_f64().ok_or("fence vertex is not a number")?;
+        fence_points.push((lat, lng));
+    }
+    if fence_points.len() < 3 {
+        return Err("fence has fewer than 3 vertices".to_string());
+    }
+
+    let roads = obj
+        .get("roads")
+        .filter(|r| r.is_object())
+        .ok_or("mod is missing roads")?
+        .clone();
+
+    let updated_at = obj
+        .get("meta")
+        .and_then(|m| m.get("updatedAt"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+
+    Ok(SchoolModDoc {
+        school: school.to_string(),
+        policy: [parsed[0].clone(), parsed[1].clone()],
+        valid_time,
+        fence_points,
+        roads,
+        updated_at,
+    })
+}
+
+/// One sex's band out of its rule object; a missing object is an error, a missing field is 0.
+fn rule_band(value: Option<&serde_json::Value>, sex: usize) -> Result<RuleBand, String> {
+    let obj = value
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| format!("mod is missing policy[{sex}]"))?;
+    Ok(RuleBand {
+        speed_top: field_f64(obj, "speedTop"),
+        speed_bottom: field_f64(obj, "speedBottom"),
+        step_top: field_f64(obj, "stepTop") as i32,
+        step_bottom: field_f64(obj, "stepBottom"),
+        min_run_time: field_f64(obj, "minRunTime") as i32,
+        day_goal: field_f64(obj, "dayGoal"),
+        valid_date: obj.get("validDate").and_then(|v| {
+            let span = v.as_object()?;
+            Some(ValidDateSpan {
+                start: span.get("start")?.as_str()?.to_string(),
+                end: span.get("end")?.as_str()?.to_string(),
+            })
+        }),
+    })
+}
+
+fn field_f64(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> f64 {
+    obj.get(key).and_then(serde_json::Value::as_f64).unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::{HttpClient, HttpError, HttpRequest, HttpResponse};
+    use std::cell::RefCell;
+
+    /// A client answering a scripted list of bodies in order, recording the URLs it saw.
+    struct MockClient {
+        answers: Vec<Result<(u16, String), String>>,
+        seen: RefCell<Vec<String>>,
+    }
+
+    impl HttpClient for MockClient {
+        fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
+            self.seen.borrow_mut().push(request.url.clone());
+            let Some(answer) = self.answers.get(self.seen.borrow().len() - 1) else {
+                return Err(HttpError::Transport("no scripted answer".into()));
+            };
+            match answer {
+                Ok((status, body)) => Ok(HttpResponse {
+                    status: *status,
+                    headers: Vec::new(),
+                    body: body.as_bytes().to_vec(),
+                }),
+                Err(message) => Err(HttpError::Transport(message.clone())),
+            }
+        }
+    }
+
+    fn mod_text() -> String {
+        serde_json::json!({
+            "meta": {"school": "Test University Main Campus", "updatedAt": "2026-12-04"},
+            "policy": [
+                {"dayGoal": 5000.0, "minDistance": 1000,
+                 "validTime": [{"start": "06:00:00", "end": "21:00:00"}]},
+                {"dayGoal": 8000.0, "minDistance": 1500, "speedTop": 2.17,
+                 "speedBottom": 10.0, "stepTop": 300, "stepBottom": 60,
+                 "minRunTime": 360, "validTime": [{"start": "06:00:00", "end": "21:00:00"}],
+                 "validDate": {"start": "2026-09-15", "end": "2026-12-27"}}
+            ],
+            "fence": {"points": [[22.4, 113.4], [22.5, 113.4], [22.5, 113.5]]},
+            "roads": {"type": "FeatureCollection", "features": []}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn the_mod_hash_is_the_raw_spelling_not_the_fold() {
+        // The mods repository pins the file name over the verbatim string; the folded digest of
+        // the same name is a different key and must never leak into a file URL.
+        let raw = super::mod_hash("Demo University Main Campus");
+        let folded = crate::data::school_key::digest_of("Demo University Main Campus");
+        assert_ne!(raw, folded.chars().take(HASH_CHARS).collect::<String>());
+        assert_eq!(raw.len(), HASH_CHARS);
+        assert!(raw.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        // SHA-256 of the raw bytes, cut to seven: pinned against an independent computation.
+        assert_eq!(super::mod_hash("x"), "2d71164");
+    }
+
+    #[test]
+    fn a_manifest_check_returns_the_whole_ref_list_oldest_first() {
+        let hash = mod_hash("Test University Main Campus");
+        let manifest = serde_json::json!({ hash.clone(): ["7340b10", "olderref"] }).to_string();
+        let client = MockClient {
+            answers: vec![Ok((200, manifest))],
+            seen: RefCell::new(Vec::new()),
+        };
+        let (got, refs) = manifest_refs(&client, "Test University Main Campus", Duration::from_secs(45)).expect("refs");
+        assert_eq!(got, hash);
+        assert_eq!(refs, vec!["7340b10".to_string(), "olderref".to_string()]);
+        assert!(client.seen.borrow()[0].ends_with("manifest.json"));
+    }
+
+    #[test]
+    fn a_download_walks_manifest_then_file_and_reads_for_you() {
+        let hash = mod_hash("Test University Main Campus");
+        let manifest = serde_json::json!({ hash.clone(): ["7340b10", "olderref"] }).to_string();
+        let client = MockClient {
+            answers: vec![Ok((200, manifest)), Ok((200, mod_text()))],
+            seen: RefCell::new(Vec::new()),
+        };
+        let fetch = download_mod(&client, "Test University Main Campus", Duration::from_secs(45), None).expect("fetch");
+        assert_eq!(fetch.r#ref, "olderref", "the last ref is the newest version");
+        assert!(fetch.text.contains("\"Test University Main Campus\""));
+        // Download reads for you: the parsed attributes ride the answer.
+        assert_eq!(fetch.doc.school, "Test University Main Campus");
+        assert_eq!(fetch.doc.policy[1].speed_top, 2.17);
+        let seen = client.seen.borrow().clone();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].ends_with("manifest.json"));
+        assert!(seen[1].contains("@olderref/collected/"), "the file URL carries the ref");
+    }
+
+    #[test]
+    fn a_download_at_a_chosen_ref_skips_the_manifest() {
+        let client = MockClient {
+            answers: vec![Ok((200, mod_text()))],
+            seen: RefCell::new(Vec::new()),
+        };
+        let fetch =
+            download_mod(&client, "Test University Main Campus", Duration::from_secs(45), Some("7340b10"))
+                .expect("fetch");
+        assert_eq!(fetch.r#ref, "7340b10");
+        // Ref switching: only the file was fetched, the manifest was never consulted.
+        assert_eq!(client.seen.borrow().len(), 1);
+        assert!(client.seen.borrow()[0].contains("@7340b10/collected/"));
+    }
+
+    #[test]
+    fn a_school_without_an_entry_is_not_published_not_broken() {
+        let manifest = serde_json::json!({"other": ["ref"]}).to_string();
+        let client = MockClient {
+            answers: vec![Ok((200, manifest))],
+            seen: RefCell::new(Vec::new()),
+        };
+        let error = manifest_refs(&client, "an unpublished school", Duration::from_secs(45)).unwrap_err();
+        assert!(matches!(error, ModError::NotPublished { .. }));
+    }
+
+    #[test]
+    fn a_manifest_failure_is_its_own_case() {
+        let client = MockClient {
+            answers: vec![Err("connection reset".to_string())],
+            seen: RefCell::new(Vec::new()),
+        };
+        assert!(matches!(
+            manifest_refs(&client, "whatever", Duration::from_secs(45)),
+            Err(ModError::Manifest(_))
+        ));
+        // A non-2xx manifest is the same case: a 404 body is not a manifest.
+        let client = MockClient {
+            answers: vec![Ok((404, "gone".to_string()))],
+            seen: RefCell::new(Vec::new()),
+        };
+        assert!(matches!(
+            manifest_refs(&client, "whatever", Duration::from_secs(45)),
+            Err(ModError::Manifest(_))
+        ));
+    }
+
+    #[test]
+    fn a_download_of_an_unparsable_file_is_a_parse_error_not_a_download_error() {
+        let hash = mod_hash("Test University Main Campus");
+        let manifest = serde_json::json!({ hash.clone(): ["ref"] }).to_string();
+        let client = MockClient {
+            answers: vec![Ok((200, manifest)), Ok((200, "{\"school\":\"\"}".to_string()))],
+            seen: RefCell::new(Vec::new()),
+        };
+        let error =
+            download_mod(&client, "Test University Main Campus", Duration::from_secs(45), None).unwrap_err();
+        assert!(matches!(error, ModError::Parse(cause) if cause.contains("school")));
+    }
+
+    #[test]
+    fn a_parse_reads_both_genders_the_window_and_the_fence() {
+        let doc = parse_mod(&mod_text()).expect("parses");
+        assert_eq!(doc.school, "Test University Main Campus");
+        assert_eq!(doc.policy[1].speed_top, 2.17);
+        assert_eq!(doc.policy[1].step_top, 300);
+        assert_eq!(doc.policy[1].min_run_time, 360);
+        assert_eq!(doc.policy[1].day_goal, 8000.0);
+        // A field the sex's own rule does not carry reads 0, not the other sex's value.
+        assert_eq!(doc.policy[0].speed_top, 0.0);
+        assert_eq!(doc.policy[0].day_goal, 5000.0);
+        // The semester window rides per-sex (both slots carry the same campus-level dates);
+        // a sex without it reads None, not the other sex's value.
+        assert_eq!(
+            doc.policy[1].valid_date,
+            Some(ValidDateSpan { start: "2026-09-15".into(), end: "2026-12-27".into() })
+        );
+        assert_eq!(doc.policy[0].valid_date, None);
+        assert_eq!(doc.valid_time.len(), 1);
+        assert_eq!(doc.valid_time[0].start, "06:00:00");
+        assert_eq!(doc.valid_time[0].end, "21:00:00");
+        assert_eq!(doc.fence_points.len(), 3);
+        assert_eq!(doc.fence_points[0], (22.4, 113.4));
+        assert_eq!(doc.updated_at.as_deref(), Some("2026-12-04"));
+        // The roads segment rides verbatim.
+        assert_eq!(doc.roads["type"], "FeatureCollection");
+    }
+
+    #[test]
+    fn a_missing_section_names_itself() {
+        for (text, section) in [
+            (r#"{"meta":{}}"#, "meta.school"),
+            (r#"{"meta":{"school":"x"}}"#, "policy"),
+            (r#"{"meta":{"school":"x"},"policy":{}}"#, "missing policy"),
+            (r#"{"meta":{"school":"x"},"policy":[{"dayGoal":0}]}"#, "two elements"),
+            (r#"{"meta":{"school":"x"},"policy":[{"dayGoal":1},{"dayGoal":1}]}"#, "fence"),
+            (
+                r#"{"meta":{"school":"x"},"policy":[{"dayGoal":1},{"dayGoal":1}],"fence":{"points":[[1,1],[2,2]]}}"#,
+                "3 vertices",
+            ),
+            (r#"{"meta":{"school":"x"},"policy":[{"dayGoal":1},{"dayGoal":1}],"fence":{"points":[[1,1],[2,2],[3,3]]}}"#, "roads"),
+            (r#"{"meta":{"school":""}}"#, "meta.school"),
+            ("not json", "not valid JSON"),
+        ] {
+            let error = parse_mod(text).unwrap_err();
+            assert!(error.contains(section), "{section}: {error}");
+        }
+    }
+
+    #[test]
+    fn rules_without_a_valid_time_parse_to_an_empty_window_list() {
+        let mut root: serde_json::Value = serde_json::from_str(&mod_text()).unwrap();
+        for slot in root["policy"].as_array_mut().unwrap() {
+            slot.as_object_mut().unwrap().remove("validTime");
+        }
+        let doc = parse_mod(&root.to_string()).expect("parses");
+        assert!(doc.valid_time.is_empty(), "no window is a fact, not an error");
+    }
+}

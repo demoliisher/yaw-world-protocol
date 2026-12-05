@@ -1,0 +1,54 @@
+[package]
+name = "yaw-world-protocol"
+version = "0.1.0"
+edition = "2021"
+# crypto.rs uses `repeat_n`, `div_ceil`, `is_multiple_of` and `as_chunks_mut`.
+rust-version = "1.88"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+# The trajectory generator is its own crate — protocol only wires it into the FFI surface,
+# so the Android client reaches `simulate_with_points` through the same `.so`; the mod and
+# the checkpoints are handed in ready-made by the caller, and this crate touches no network.
+yaw-world-running-simulator = { path = "../yaw-world-running-simulator" }
+serde = { version = "1", features = ["derive"] }
+# `float_roundtrip`: without it the JSON parser is off by one ULP on some doubles, which
+# is enough to move a `totalDis` digit in the packet.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+# No direct `libm` dependency and no `libm::` calls: the row geometry tracks the JVM's
+# `Math.sin/cos/asin/atan2`, and the fdlibm port differs from them by one ULP on some inputs
+# (measured on `GeoPoint::distance_meters`). `std`'s trig is the one that agrees. (`libm` still
+# rides in `Cargo.lock` as a transitive dependency of `rsa`, via `num-traits`; nothing calls it.)
+rand = "0.8"
+md5 = "0.7"
+sha2 = "0.10"
+aes = "0.8"
+base64 = "0.22"
+flate2 = "1"
+rsa = "0.9"
+# Blocking HTTP for the gateway calls. No tokio, no reqwest: the crate is a cdylib that the
+# Android client calls on its own thread, and an async runtime would drag a reactor into it.
+# `rustls` is the default provider (`ring`), so a C compiler is needed at build time; on this
+# machine that is C:\msys64\ucrt64\bin on PATH (gcc 16). Without it `ring` fails in cc-rs.
+ureq = { version = "3.5", default-features = false, features = ["rustls", "gzip"] }
+# NFKC for the school-name digest (`data/school_key.rs`). The normalization is a published
+# contract: every digest in the `campus-nav` manifest was computed over this fold, so it is
+# taken from the Unicode tables rather than hand-rolled.
+unicode-normalization = "0.1"
+jni = { version = "0.21", optional = true }
+
+[build-dependencies]
+# `build.rs` hashes the core source set to stamp the version. `sha2` is already a runtime
+# dependency, so this adds no new crate to the tree and no new lockfile entry.
+sha2 = "0.10"
+
+[features]
+default = []
+jni-bridge = ["jni"]
+
+[profile.release]
+lto = true
+opt-level = 3
+strip = true
