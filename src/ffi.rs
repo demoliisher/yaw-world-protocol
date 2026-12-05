@@ -1116,7 +1116,7 @@ fn next_value(state: Option<crate::session::checkpoints::CheckpointState>) -> se
 }
 
 // ---------------------------------------------------------------------------------------------
-// The trajectory generator (`yaw-world-running-simulator`), through the same JSON-in/JSON-out
+// The trajectory generator (crate `simulator`, repository yaw-world-running-simulator), through the same JSON-in/JSON-out
 // door as everything else. The sim is its own crate; this entry only adapts its
 // `simulate_with_points` to the FFI surface, so the Android client reaches the generator over
 // the `.so` it already loads instead of a second native artifact.
@@ -1139,7 +1139,7 @@ pub fn sim_run_json(input: &str) -> String {
         Some(value @ serde_json::Value::Object(_)) => value.clone(),
         _ => return err("missing mod"),
     };
-    let m = match yaw_world_running_simulator::SchoolMod::from_value(&mod_value) {
+    let m = match simulator::SchoolMod::from_value(&mod_value) {
         Ok(m) => m,
         Err(error) => return err(&format!("mod: {error}")),
     };
@@ -1182,7 +1182,7 @@ pub fn sim_run_json(input: &str) -> String {
                     .get("isFixed")
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false);
-                points.push(yaw_world_running_simulator::SimCheckpoint {
+                points.push(simulator::SimCheckpoint {
                     id,
                     name,
                     gcj02,
@@ -1211,7 +1211,7 @@ pub fn sim_run_json(input: &str) -> String {
         Ok(params) => params,
         Err(message) => return err(&message),
     };
-    match yaw_world_running_simulator::simulate_with_points(
+    match simulator::simulate_with_points(
         &m,
         &params,
         start,
@@ -1237,8 +1237,8 @@ pub fn sim_run_json(input: &str) -> String {
 /// uniformly from that band.
 fn params_of(
     request: &serde_json::Value,
-) -> Result<yaw_world_running_simulator::SimParams, String> {
-    let mut params = yaw_world_running_simulator::SimParams::default();
+) -> Result<simulator::SimParams, String> {
+    let mut params = simulator::SimParams::default();
     let Some(overrides) = request.get("params") else {
         return Ok(params);
     };
