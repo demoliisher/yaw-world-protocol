@@ -15,10 +15,38 @@
 //! 4xx/5xx are responses, not errors: the gateway answers refusals as `{status,error,message}`
 //! bodies that the caller has to read.
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// Redirect budget for a following request. `ureq`'s own default is 10.
 pub const MAX_REDIRECTS: u32 = 10;
+
+/// Process-wide HTTP proxy for every outgoing request, set once at load time (the Android JNI
+/// bridge's `setHttpProxy`). `ureq`'s own env-var detection (`ALL_PROXY`/`HTTP_PROXY`) is dead on
+/// Android — app processes inherit no environment from `settings put global http_proxy` — so the
+/// host must hand the URL in explicitly. `None` means direct connection.
+static PROXY_URL: Mutex<Option<String>> = Mutex::new(None);
+
+/// Set the process-wide proxy. An empty string clears it. Invalid URLs fail fast here.
+pub fn set_proxy_url(url: &str) -> Result<(), String> {
+    let mut guard = PROXY_URL
+        .lock()
+        .expect("proxy mutex poisoned");
+    if url.is_empty() {
+        *guard = None;
+        return Ok(());
+    }
+    ureq::Proxy::new(url).map_err(|error| error.to_string())?;
+    *guard = Some(url.to_string());
+    Ok(())
+}
+
+fn proxy_url() -> Option<String> {
+    PROXY_URL
+        .lock()
+        .expect("proxy mutex poisoned")
+        .clone()
+}
 
 /// Default per-request timeout. The app sets 10 s connect/read on login and 20 s on the API
 /// client; 15 s sits between them and is what every call here uses unless it says otherwise.
@@ -210,16 +238,23 @@ impl HttpClient for UreqHttpClient {
         } else {
             request.timeout
         };
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(timeout))
-            .max_redirects(if request.follow_redirects {
-                MAX_REDIRECTS
-            } else {
-                0
-            })
-            .http_status_as_error(false)
-            .build()
-            .into();
+        let agent: ureq::Agent = {
+            let mut config = ureq::Agent::config_builder()
+                .timeout_global(Some(timeout))
+                .max_redirects(if request.follow_redirects {
+                    MAX_REDIRECTS
+                } else {
+                    0
+                })
+                .http_status_as_error(false);
+            if let Some(url) = proxy_url() {
+                // Fail fast on a bad URL even though set_proxy_url validated it: the global may
+                // have been set by a caller that skipped validation.
+                let proxy = ureq::Proxy::new(&url).expect("invalid proxy url");
+                config = config.proxy(Some(proxy));
+            }
+            config.build().into()
+        };
 
         let url = request.url.as_str();
         let result = match request.method {
@@ -307,6 +342,15 @@ pub fn put_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_setter_validates_and_clears() {
+        assert!(set_proxy_url("not a url").is_err());
+        assert!(set_proxy_url("http://127.0.0.1:3128").is_ok());
+        assert_eq!(proxy_url(), Some("http://127.0.0.1:3128".to_string()));
+        assert!(set_proxy_url("").is_ok());
+        assert_eq!(proxy_url(), None);
+    }
 
     #[test]
     fn redirect_policy_is_per_verb() {

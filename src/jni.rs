@@ -496,4 +496,20 @@ mod bridge {
         let input = input_str(&mut env, &request);
         jstr(&mut env, &crate::ffi::school_mod_parse_json(&input))
     }
+
+    /// Set the HTTP proxy every core HTTP call goes through. `""` clears it.
+    /// Returns "ok", or `{"error":..}` when the URL does not parse.
+    /// Java signature: String setHttpProxy(String url)
+    #[no_mangle]
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_setHttpProxy(
+        mut env: JNIEnv,
+        _class: JClass,
+        url: JString,
+    ) -> jstring {
+        let url = input_str(&mut env, &url);
+        match crate::http::set_proxy_url(&url) {
+            Ok(()) => jstr(&mut env, "{\"ok\":true}"),
+            Err(message) => jstr(&mut env, &crate::ffi::err(&message)),
+        }
+    }
 }

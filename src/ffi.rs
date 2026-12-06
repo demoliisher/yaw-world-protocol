@@ -707,7 +707,7 @@ fn value_of(request: &serde_json::Value) -> Result<Vec<u8>, String> {
 
 
 
-fn err(msg: &str) -> String {
+pub(crate) fn err(msg: &str) -> String {
     json!({ "error": msg }).to_string()
 }
 
