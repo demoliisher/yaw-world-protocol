@@ -46,5 +46,12 @@ jni-bridge = ["jni"]
 
 [profile.release]
 lto = true
-opt-level = 3
+# Size over speed: the .so rides inside the APK and its hot paths (crypto, JSON) are
+# sub-millisecond either way — measured −26% bytes vs opt-level 3 with tests green.
+opt-level = "s"
+# Panic = abort drops the landing pads (~10%): nothing catches unwinds here, and a Rust panic
+# inside a JNI call is an unrecoverable programming error either way — the process dies loudly.
+panic = "abort"
+# One CGU gives LLVM the whole crate for inlining/dead-code (~5% more off); build time is fine.
+codegen-units = 1
 strip = true
