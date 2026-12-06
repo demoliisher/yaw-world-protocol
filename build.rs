@@ -16,48 +16,12 @@ fn main() {
 
     let mut files = Vec::new();
     collect_rust_sources(&src, &src, &mut files);
-    // The simulator crate rides into the artifact as a path dependency: its
-    // source is as much a part of what the `.so` executes as this crate's
-    // own, so it hashes into the same digest (its `src/` re-rooted, paths
-    // prefixed `simulator/` to keep them distinct from ours).
-    let sim_src = root
-        .parent()
-        .expect("build.rs: crate has no parent directory")
-        .join("yaw-world-running-simulator/src");
-    if sim_src.is_dir() {
-        let mut sim_files = Vec::new();
-        collect_rust_sources(&sim_src, &sim_src, &mut sim_files);
-        for rel in sim_files {
-            files.push(format!("simulator/{rel}"));
-        }
-    }
     files.sort();
 
-    // (relative path, absolute file): simulator entries live outside this
-    // crate's src/, so each file keeps its own read path alongside the
-    // digest path.
-    let reads: Vec<(String, PathBuf)> = {
-        let sim_root = root
-            .parent()
-            .expect("build.rs: crate has no parent directory")
-            .join("yaw-world-running-simulator/src");
-        files
-            .into_iter()
-            .map(|rel| {
-                let base = if let Some(rest) = rel.strip_prefix("simulator/") {
-                    sim_root.join(rest)
-                } else {
-                    src.join(&rel)
-                };
-                (rel, base)
-            })
-            .collect()
-    };
-
     let mut hasher = Sha256::new();
-    for (rel, path) in &reads {
-        let bytes = std::fs::read(path)
-            .unwrap_or_else(|e| panic!("build.rs: cannot read {}: {e}", path.display()));
+    for rel in &files {
+        let bytes = std::fs::read(src.join(rel))
+            .unwrap_or_else(|e| panic!("build.rs: cannot read {}: {e}", rel));
         // Line endings are **not** part of the source. A checkout with `core.autocrlf=true`
         // (Windows) has CRLF on disk, one with `false` has LF, and both are the same commit. Hashing
         // the raw bytes would make `CORE_VERSION` — and therefore the startup check in
@@ -85,7 +49,6 @@ fn main() {
     // string from silently describing the previous source set after an edit under src/.
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=../yaw-world-running-simulator/src");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 }
 

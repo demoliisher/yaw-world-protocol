@@ -446,20 +446,6 @@ mod bridge {
         jstr(&mut env, &crate::ffi::checkpoints_json(&input))
     }
 
-    /// Simulate one scoring run through caller-supplied checkpoints (the record page's generator).
-    /// Same input and the same implementation as the C ABI's `campus_sim_run`; the answer is the
-    /// sim's `RunRecord` JSON, or `{"error":..}` for a refused plan.
-    /// Java signature: String simRun(String requestJson)
-    #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_simRun(
-        mut env: JNIEnv,
-        _class: JClass,
-        request: JString,
-    ) -> jstring {
-        let input = input_str(&mut env, &request);
-        jstr(&mut env, &crate::ffi::sim_run_json(&input))
-    }
-
     /// Manifest check: one school's ref list from the mods manifest (oldest first, newest last).
     /// The client decides from this whether a download is needed and which ref to switch to.
     /// Java signature: String schoolModManifest(String requestJson)

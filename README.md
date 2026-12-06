@@ -19,8 +19,6 @@ front end only, and consumes this crate as a prebuilt `libyaw_world_protocol.so`
 - **Data semantics** (`src/data/`): school-name normalization, geocode response models.
 - **Third-party sources** (`src/source/`): Amap and Nominatim reverse geocoding, jsDelivr
   document fetches — one request per call, orchestration stays in the app.
-- **Simulator bridge** (`yaw-world-running-simulator`): the track generator rides the same
-  `.so` through `simRun`; the mod and checkpoints are handed in by the caller.
 
 The crate targets Android first (JNI, feature `jni-bridge`) but the session and collect layers
 are plain library code tested with `cargo test`.

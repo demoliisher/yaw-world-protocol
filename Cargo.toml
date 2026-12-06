@@ -9,10 +9,6 @@ rust-version = "1.88"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
-# The trajectory generator is its own crate — protocol only wires it into the FFI surface,
-# so the Android client reaches `simulate_with_points` through the same `.so`; the mod and
-# the checkpoints are handed in ready-made by the caller, and this crate touches no network.
-simulator = { path = "../yaw-world-running-simulator" }
 serde = { version = "1", features = ["derive"] }
 # `float_roundtrip`: without it the JSON parser is off by one ULP on some doubles, which
 # is enough to move a `totalDis` digit in the packet.
