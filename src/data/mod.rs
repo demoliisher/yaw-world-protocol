@@ -10,10 +10,9 @@
 //!
 //! **The caller owns every path.** No function here creates a directory, chooses a root, or
 //! remembers one: `FileCache::new` takes the root it is handed and the only directory it makes is
-//! that root, on the first write. There is deliberately no `data::init(data_dir)` global: two caches
-//! with different roots, bounds and key rules are live at once today (the basemap and the school
-//! road network), they are constructed in different places, and a process global would make
-//! `cargo test` order-dependent. Kotlin's `filesDir` stays Kotlin's.
+//! that root, on the first write. There is deliberately no `data::init(data_dir)` global: a cache
+//! is constructed by its caller with the root and bounds that caller owns, and a process global
+//! would make `cargo test` order-dependent. Kotlin's `filesDir` stays Kotlin's.
 //!
 //! **No clock is read.** Where a caller needs "now" (cache freshness) it passes it, the same way
 //! `collect/` takes `nowElapsedMillis` from Kotlin. A state machine with a platform clock in it
@@ -40,8 +39,8 @@ use serde::Serialize;
 
 /// A latitude/longitude box around a campus; `CampusRoads.Frame` in the client.
 ///
-/// It is the basemap cache's key (`cache::frame_key`) and the camera fallback when no fence is
-/// known, which is why the road-network parse hands one back.
+/// It is the camera fallback when no fence is known, which is why the road-network parse hands one
+/// back.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Frame {
     pub south: f64,

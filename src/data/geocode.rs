@@ -17,10 +17,6 @@
 //! Real device records store **one segment, the city**, so [`amap_city`] takes `city` and nothing
 //! else: the three-way concatenation the SDK does does not match what the server keeps. A failed
 //! lookup writes `""`. That is the official failure state, not a fallback this crate invented.
-//!
-//! [`cache_key`] is the one thing here with no Kotlin counterpart: the client reverse-geocodes on
-//! every upload and caches nothing. It is core's own shape, written once and pinned by a test, so a
-//! cached answer and a fresh one can never be keyed differently.
 
 use serde_json::Value;
 
@@ -91,24 +87,6 @@ pub fn nominatim_city(root: Option<&Value>) -> String {
 /// Nominatim's keys for the "city" level, most common first.
 const CITY_KEYS: [&str; 5] = ["city", "municipality", "county", "town", "village"];
 
-/// The cache key for a coordinate's address, or `None` when the coordinate is not usable.
-///
-/// Both components are rounded to three decimals, the same ~100 m cell the basemap cache uses
-/// (`cache::frame_key`): two fixes in the same square share one address, which is what a name is
-/// for. The separators are `-` only, so `KeyPolicy::Slug` keeps the key unchanged and it equals
-/// the file stem it is stored under. There is no Kotlin caller yet (the client reverse-geocodes
-/// every upload and caches nothing), so this shape is core's own, pinned by a test.
-pub fn cache_key(latitude: f64, longitude: f64) -> Option<String> {
-    if !usable_coordinate(latitude, longitude) {
-        return None;
-    }
-    Some(format!(
-        "geo-{}-{}",
-        crate::data::cache::milli(latitude),
-        crate::data::cache::milli(longitude),
-    ))
-}
-
 /// Gson's `JsonObject.get(key)?.asString` behind the client's own `string()` helper: a missing key,
 /// a `null` and a nested object read as the empty string, and the value is trimmed.
 fn field(map: &serde_json::Map<String, Value>, key: &str) -> String {
@@ -122,9 +100,7 @@ fn field(map: &serde_json::Map<String, Value>, key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        amap_city, amap_parts, cache_key, nominatim_city, usable_coordinate, AddressParts,
-    };
+    use super::{amap_city, amap_parts, nominatim_city, usable_coordinate, AddressParts};
     use serde_json::Value;
 
     fn json(text: &str) -> Value {
@@ -250,36 +226,5 @@ mod tests {
         assert!(!usable_coordinate(22.479294, 1.0));
         assert!(!usable_coordinate(0.0, 0.0));
         assert!(!usable_coordinate(f64::NAN, 113.416801));
-    }
-
-    #[test]
-    fn a_cache_key_is_a_hundred_metre_cell_and_only_for_a_usable_coordinate() {
-        assert_eq!(
-            cache_key(22.479294, 113.416801).as_deref(),
-            Some("geo-22479-113417")
-        );
-        // 0.0001° away: 11 m north, so the same cell.
-        assert_eq!(
-            cache_key(22.479394, 113.416801),
-            cache_key(22.479294, 113.416801)
-        );
-        // 0.002° away: two cells north.
-        assert_ne!(
-            cache_key(22.481294, 113.416801),
-            cache_key(22.479294, 113.416801)
-        );
-        assert_eq!(cache_key(0.0, 0.0), None);
-        assert_eq!(cache_key(1.0, 113.0), None);
-    }
-
-    #[test]
-    fn a_cache_key_is_a_key_the_slug_policy_accepts() {
-        let key = cache_key(22.479294, 113.416801).expect("a key");
-        assert_eq!(
-            crate::data::cache::KeyPolicy::Slug
-                .file_name(&key)
-                .as_deref(),
-            Some(key.as_str())
-        );
     }
 }

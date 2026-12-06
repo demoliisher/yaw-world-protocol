@@ -649,9 +649,9 @@ fn seconds_of(request: &serde_json::Value, key: &str) -> Result<u64, String> {
 /// `{"root","policy","maxBytes","maxEntries"}` → a cache, or the sentence explaining what is
 /// missing.
 ///
-/// The bounds are required rather than defaulted: the client keeps them per cache (400 KiB and 8
-/// campuses for the basemap, 512 KiB and 16 schools for the road network), and one cache's bound
-/// silently applied to another is worse than a refused call.
+/// The bounds are required rather than defaulted: the client owns them per cache (512 KiB and 16
+/// schools for the road network), and a bound silently applied to the wrong cache is worse than a
+/// refused call.
 fn cache_of(request: &serde_json::Value) -> Result<crate::data::cache::FileCache, String> {
     use crate::data::cache::{FileCache, KeyPolicy};
 
@@ -675,8 +675,8 @@ fn cache_of(request: &serde_json::Value) -> Result<crate::data::cache::FileCache
 /// `ttlSecs` and `nowSecs` travel together or not at all.
 ///
 /// A TTL without a clock cannot be judged, and nothing in this crate reads a platform clock, so the
-/// caller supplies both. No `ttlSecs` means "believe the entry forever", which is what the basemap
-/// and the road network do today.
+/// caller supplies both. No `ttlSecs` means "believe the entry forever", which is what the road
+/// network does today.
 fn freshness_of(
     request: &serde_json::Value,
 ) -> Result<Option<crate::data::cache::Freshness>, String> {

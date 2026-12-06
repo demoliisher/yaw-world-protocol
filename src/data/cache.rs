@@ -13,81 +13,45 @@
 //!   truncated file come back as a miss, and the `2..=max_bytes` bound is what catches it. A cache
 //!   is disposable; a second file per entry is more state than the guarantee is worth.
 //!
-//! **Freshness is the caller's.** Kotlin's `KeyedFileCache` records no TTL, and its one time-based
-//! rule cannot be one: `RemoteCampusBasemapRepository.build`
-//! (`data/location/RemoteCampusBasemapRepository.kt:39-47`) re-believes an "this campus really has
-//! no roads in OSM" answer for `CampusBasemapCache.EMPTY_RETRY_MILLIS` (seven days) by reading the
-//! `fetchedAtMillis` the *document* carries, and believes a good document forever. The decision is a
-//! property of the content, not of the entry, so a per-entry file TTL could not express it, and
-//! storing one would mean a sidecar file and a second partial-write mode. So the entry's
-//! last-modified time is the clock and [`Freshness`] is the caller's: pass `None` to believe an
-//! entry forever (what the basemap and the road network do today), or a ttl to make an old value a
-//! miss.
+//! **Freshness is the caller's.** The entry records no TTL of its own: whether a value is still
+//! believed is a property of the content, not of the entry, so a per-entry file TTL could not
+//! express it, and storing one would mean a sidecar file and a second partial-write mode. So the
+//! entry's last-modified time is the clock and [`Freshness`] is the caller's: pass `None` to
+//! believe an entry forever (what the road network does), or a ttl to make an old value a miss.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::Frame;
-
 /// Which strings may become a file name.
 ///
-/// This is the `fileNameFor` lambda each Kotlin cache passes to `KeyedFileCache`, collapsed into
-/// the two rules that exist today. A key the policy rejects is a miss and a refused write; it is
-/// never an error and never a path.
+/// This is the `fileNameFor` lambda Kotlin's `KeyedFileCache` takes, reduced to the one rule a
+/// cache uses today. A key the policy rejects is a miss and a refused write; it is never an error
+/// and never a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyPolicy {
-    /// Letters, digits and `-`, 6 to 40 characters.
-    ///
-    /// The basemap's `campus_30250-120113-30263-120129` and the geocode key
-    /// `geo-22479-113417` both live here. Note what the rule does to the first one: `_` is not in the
-    /// accepted set, so its file is `campus30250-120113-30263-120129.json` and `keys()` reports that
-    /// stem. That is the client's own behaviour (`FileCampusBasemapCache.fileNameFor`), kept so an
-    /// existing cache keeps being read after the swap; the geocode key avoids the `_` so that its
-    /// key and its file stem are the same string.
-    Slug,
     /// Exactly 64 lowercase hex characters: the school-name digest.
     HexDigest,
 }
 
 impl KeyPolicy {
-    /// The labels the JSON exports take: `"slug"` and `"digest"`.
+    /// The label the JSON exports take: `"digest"`.
     pub fn parse(label: &str) -> Option<KeyPolicy> {
-        match label {
-            "slug" => Some(KeyPolicy::Slug),
-            "digest" => Some(KeyPolicy::HexDigest),
-            _ => None,
-        }
+        (label == "digest").then_some(KeyPolicy::HexDigest)
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            KeyPolicy::Slug => "slug",
-            KeyPolicy::HexDigest => "digest",
-        }
+        "digest"
     }
 
     /// The file stem for `key`, or `None` when this policy does not accept it.
     pub fn file_name(self, key: &str) -> Option<String> {
-        match self {
-            KeyPolicy::Slug => {
-                // Kotlin filters first and checks the *filtered* length, so `a/b` and `ab` are the
-                // same entry. Kept as-is: the point is that only these characters reach the disk.
-                let kept: String = key
-                    .chars()
-                    .filter(|c| c.is_alphanumeric() || *c == '-')
-                    .collect();
-                (6..=40).contains(&kept.chars().count()).then_some(kept)
-            }
-            KeyPolicy::HexDigest => {
-                let hex = key.len() == 64
-                    && key
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-                hex.then(|| key.to_string())
-            }
-        }
+        let hex = key.len() == 64
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        hex.then(|| key.to_string())
     }
 }
 
@@ -259,24 +223,6 @@ impl FileCache {
     }
 }
 
-/// `FileCampusBasemapCache.keyFor`: the frame rounded to three decimals (~100 m), which is fine to
-/// share one cache entry across.
-pub fn frame_key(frame: Frame) -> String {
-    format!(
-        "campus_{}-{}-{}-{}",
-        milli(frame.south),
-        milli(frame.west),
-        milli(frame.north),
-        milli(frame.east),
-    )
-}
-
-/// `Math.round(value * 1000)`: half up, so `-0.0005` rounds to `0` and not to `-1`. Rust's
-/// `f64::round` rounds half away from zero, which differs on exactly the negative half-cases.
-pub(crate) fn milli(value: f64) -> i64 {
-    (value * 1000.0 + 0.5).floor() as i64
-}
-
 /// `(last modified, path, file name)` of every `*.json` file in `root`, newest last after sorting.
 fn entry_files(root: &Path) -> Vec<(SystemTime, PathBuf, String)> {
     let Ok(entries) = fs::read_dir(root) else {
@@ -320,8 +266,7 @@ fn expired(metadata: &fs::Metadata, freshness: Option<Freshness>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{frame_key, EntryState, FileCache, Freshness, KeyPolicy};
-    use crate::data::Frame;
+    use super::{EntryState, FileCache, Freshness, KeyPolicy};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -353,104 +298,96 @@ mod tests {
         }
     }
 
-    fn basemap(root: &Path) -> FileCache {
-        FileCache::new(root, 400 * 1024, 8, KeyPolicy::Slug)
+    /// The road network's cache: its bounds and its key rule.
+    fn roads(root: &Path) -> FileCache {
+        FileCache::new(root, 512 * 1024, 16, KeyPolicy::HexDigest)
     }
 
     const DIGEST: &str = "c827ef10144505b65540b30b0a39441f04c54c32fd80d14211e3296d0f63c25e";
 
+    /// A key the digest policy accepts: 64 lowercase hex characters with `index` in the low
+    /// digits, so that keys sort in index order.
+    fn digest(index: u64) -> String {
+        format!("{index:064x}")
+    }
+
     #[test]
     fn a_written_value_reads_back_byte_for_byte() {
         let dir = ScratchDir::new("roundtrip");
-        let cache = basemap(dir.path());
-        cache
-            .write("campus_30250-120113-30263-120129", b"{\"a\":1}")
-            .expect("write");
-        assert_eq!(
-            cache.read("campus_30250-120113-30263-120129", None),
-            Some(b"{\"a\":1}".to_vec())
-        );
-        // The policy drops the underscore, so the file stem is not the key it was asked for.
-        assert_eq!(
-            cache.keys(),
-            vec!["campus30250-120113-30263-120129".to_string()]
-        );
-        assert!(dir
-            .path()
-            .join("campus30250-120113-30263-120129.json")
-            .is_file());
+        let cache = roads(dir.path());
+        cache.write(DIGEST, b"{\"a\":1}").expect("write");
+        assert_eq!(cache.read(DIGEST, None), Some(b"{\"a\":1}".to_vec()));
+        // A digest is its own file stem: the key and the name on disk are the same string.
+        assert_eq!(cache.keys(), vec![DIGEST.to_string()]);
+        assert!(dir.path().join(format!("{DIGEST}.json")).is_file());
     }
 
     #[test]
     fn the_directory_is_made_on_the_first_write_and_not_before() {
         let dir = ScratchDir::new("mkdir");
-        let cache = basemap(&dir.path().join("basemaps"));
-        assert_eq!(cache.read("campus_1-2-3-4", None), None);
+        let cache = roads(&dir.path().join("school-roads"));
+        assert_eq!(cache.read(&digest(1), None), None);
         assert_eq!(cache.keys(), Vec::<String>::new());
-        cache.write("campus_1-2-3-4", b"{}").expect("write");
-        assert!(dir.path().join("basemaps").is_dir());
+        cache.write(&digest(1), b"{}").expect("write");
+        assert!(dir.path().join("school-roads").is_dir());
     }
 
     #[test]
     fn a_key_the_policy_rejects_is_a_miss_and_a_refused_write() {
         let dir = ScratchDir::new("policy");
-        let cache = basemap(dir.path());
-        // Too short after the filter, so it never becomes a path.
-        cache
-            .write("a/b", b"{}")
-            .expect("a rejected key is not a failure");
-        assert_eq!(cache.read("a/b", None), None);
+        let cache = roads(dir.path());
+        // The policy refuses anything that is not 64 lowercase hex characters, so neither of
+        // these ever becomes a path: one is too short, the other is the right length in the
+        // wrong case.
+        for key in ["not-a-digest", &DIGEST.to_uppercase()] {
+            cache
+                .write(key, b"{}")
+                .expect("a rejected key is not a failure");
+            assert_eq!(cache.read(key, None), None);
+            assert_eq!(cache.entry_state(key, None), EntryState::Missing);
+        }
         assert_eq!(cache.keys(), Vec::<String>::new());
-        assert_eq!(cache.entry_state("a/b", None), EntryState::Missing);
+        cache.write(DIGEST, b"{}").expect("write");
+        assert_eq!(cache.keys(), vec![DIGEST.to_string()]);
+    }
 
-        // The digest policy refuses anything that is not 64 lowercase hex characters.
-        let digest_cache = FileCache::new(
-            dir.path().join("school"),
-            512 * 1024,
-            16,
-            KeyPolicy::HexDigest,
-        );
-        digest_cache
-            .write(&DIGEST.to_uppercase(), b"{}")
-            .expect("write");
-        assert_eq!(digest_cache.read(&DIGEST.to_uppercase(), None), None);
-        digest_cache.write(DIGEST, b"{}").expect("write");
-        assert_eq!(digest_cache.keys(), vec![DIGEST.to_string()]);
+    #[test]
+    fn the_label_round_trips_and_every_other_string_is_refused() {
+        let policy = KeyPolicy::HexDigest;
+        assert_eq!(KeyPolicy::parse(policy.label()), Some(policy));
+        for label in ["slug", "", "Digest", "digests"] {
+            assert_eq!(KeyPolicy::parse(label), None, "{label:?}");
+        }
     }
 
     #[test]
     fn a_truncated_or_oversized_file_reads_as_missing() {
         let dir = ScratchDir::new("bounds");
-        let cache = basemap(dir.path());
+        let cache = roads(dir.path());
         fs::create_dir_all(dir.path()).expect("mkdir");
-        fs::write(entry_path(dir.path(), "campus_1-2-3-4"), b"{").expect("write");
-        assert_eq!(
-            cache.entry_state("campus_1-2-3-4", None),
-            EntryState::Missing
-        );
-        assert_eq!(cache.read("campus_1-2-3-4", None), None);
+        fs::write(entry_path(dir.path(), &digest(1)), b"{").expect("write");
+        assert_eq!(cache.entry_state(&digest(1), None), EntryState::Missing);
+        assert_eq!(cache.read(&digest(1), None), None);
 
-        let small = FileCache::new(dir.path(), 8, 8, KeyPolicy::Slug);
-        small.write("campus_1-2-3-5", b"0123456789").expect("write");
-        assert_eq!(small.read("campus_1-2-3-5", None), None);
-        assert_eq!(
-            small.entry_state("campus_1-2-3-5", None),
-            EntryState::Missing
-        );
+        let small = FileCache::new(dir.path(), 8, 8, KeyPolicy::HexDigest);
+        small.write(&digest(2), b"0123456789").expect("write");
+        assert_eq!(small.read(&digest(2), None), None);
+        assert_eq!(small.entry_state(&digest(2), None), EntryState::Missing);
     }
 
     #[test]
     fn no_freshness_amount_believes_an_old_entry_forever() {
         let dir = ScratchDir::new("forever");
-        let cache = basemap(dir.path());
-        cache.write("campus_1-2-3-4", b"{}").expect("write");
+        let cache = roads(dir.path());
+        let key = digest(1);
+        cache.write(&key, b"{}").expect("write");
         // 2100-01-01: every real TTL has run out by then, but `None` asks for no expiry at all.
         let far_future = 4_102_444_800;
-        assert_eq!(cache.read("campus_1-2-3-4", None), Some(b"{}".to_vec()));
-        assert_eq!(cache.entry_state("campus_1-2-3-4", None), EntryState::Fresh);
+        assert_eq!(cache.read(&key, None), Some(b"{}".to_vec()));
+        assert_eq!(cache.entry_state(&key, None), EntryState::Fresh);
         assert_eq!(
             cache.entry_state(
-                "campus_1-2-3-4",
+                &key,
                 Some(Freshness {
                     ttl_secs: u64::MAX - 1,
                     now_secs: far_future
@@ -463,10 +400,11 @@ mod tests {
     #[test]
     fn a_value_older_than_its_ttl_is_stale_not_missing() {
         let dir = ScratchDir::new("ttl");
-        let cache = basemap(dir.path());
-        cache.write("campus_1-2-3-4", b"{}").expect("write");
+        let cache = roads(dir.path());
+        let key = digest(1);
+        cache.write(&key, b"{}").expect("write");
         // The entry was written "now"; put the reader a week later.
-        let written = fs::metadata(entry_path(dir.path(), "campus_1-2-3-4"))
+        let written = fs::metadata(entry_path(dir.path(), &key))
             .expect("metadata")
             .modified()
             .expect("mtime")
@@ -476,7 +414,7 @@ mod tests {
         let week = 7 * 24 * 60 * 60;
         assert_eq!(
             cache.entry_state(
-                "campus_1-2-3-4",
+                &key,
                 Some(Freshness {
                     ttl_secs: week,
                     now_secs: written
@@ -486,7 +424,7 @@ mod tests {
         );
         assert_eq!(
             cache.entry_state(
-                "campus_1-2-3-4",
+                &key,
                 Some(Freshness {
                     ttl_secs: week,
                     now_secs: written + week + 1
@@ -496,7 +434,7 @@ mod tests {
         );
         assert_eq!(
             cache.read(
-                "campus_1-2-3-4",
+                &key,
                 Some(Freshness {
                     ttl_secs: week,
                     now_secs: written + week + 1
@@ -509,94 +447,64 @@ mod tests {
     #[test]
     fn delete_removes_only_that_entry() {
         let dir = ScratchDir::new("delete");
-        let cache = basemap(dir.path());
-        cache.write("campus_1-2-3-4", b"{}").expect("write");
-        cache.write("campus_9-9-9-9", b"{}").expect("write");
-        cache.delete("campus_1-2-3-4").expect("delete");
-        assert_eq!(cache.read("campus_1-2-3-4", None), None);
-        assert_eq!(cache.read("campus_9-9-9-9", None), Some(b"{}".to_vec()));
+        let cache = roads(dir.path());
+        let (gone, kept) = (digest(1), digest(9));
+        cache.write(&gone, b"{}").expect("write");
+        cache.write(&kept, b"{}").expect("write");
+        cache.delete(&gone).expect("delete");
+        assert_eq!(cache.read(&gone, None), None);
+        assert_eq!(cache.read(&kept, None), Some(b"{}".to_vec()));
         // A second delete of the same key, and a key the policy never accepted, are both no-ops.
-        cache.delete("campus_1-2-3-4").expect("delete again");
-        cache.delete("x").expect("unwritable key");
+        cache.delete(&gone).expect("delete again");
+        cache.delete("not-a-digest").expect("unwritable key");
     }
 
     #[test]
     fn the_oldest_entries_beyond_the_bound_are_evicted() {
         let dir = ScratchDir::new("evict");
         fs::create_dir_all(dir.path()).expect("mkdir");
-        let cache = FileCache::new(dir.path(), 400 * 1024, 3, KeyPolicy::Slug);
+        let cache = FileCache::new(dir.path(), 512 * 1024, 3, KeyPolicy::HexDigest);
         // Placed with distinct mtimes first: eviction runs inside `write`, so the age order has to
         // exist before the write that crosses the bound.
         for index in 0..4u64 {
-            let key = format!("campus-{index}-2-3-4");
-            let path = entry_path(dir.path(), &key);
+            let path = entry_path(dir.path(), &digest(index));
             fs::write(&path, b"{}").expect("write");
             set_mtime(&path, 1_700_000_000 + index * 10);
         }
-        cache.write("campus-9-2-3-4", b"{}").expect("write");
+        cache.write(&digest(9), b"{}").expect("write");
         let keys = cache.keys();
         assert_eq!(keys.len(), 3, "{keys:?}");
-        assert!(!keys.contains(&"campus-0-2-3-4".to_string()), "{keys:?}");
-        assert!(!keys.contains(&"campus-1-2-3-4".to_string()), "{keys:?}");
-        assert!(keys.contains(&"campus-2-2-3-4".to_string()), "{keys:?}");
-        assert!(keys.contains(&"campus-3-2-3-4".to_string()), "{keys:?}");
-        assert!(keys.contains(&"campus-9-2-3-4".to_string()), "{keys:?}");
+        for index in [2u64, 3, 9] {
+            assert!(keys.contains(&digest(index)), "{keys:?}");
+        }
+        for index in [0u64, 1] {
+            assert!(!keys.contains(&digest(index)), "{keys:?}");
+        }
     }
 
     #[test]
     fn eviction_ties_are_broken_by_name() {
         let dir = ScratchDir::new("ties");
         fs::create_dir_all(dir.path()).expect("mkdir");
-        let cache = FileCache::new(dir.path(), 400 * 1024, 3, KeyPolicy::Slug);
-        for key in ["campus-b-2-3-4", "campus-a-2-3-4", "campus-c-2-3-4"] {
-            let path = entry_path(dir.path(), key);
+        let cache = FileCache::new(dir.path(), 512 * 1024, 3, KeyPolicy::HexDigest);
+        for key in [digest(2), digest(1), digest(3)] {
+            let path = entry_path(dir.path(), &key);
             fs::write(&path, b"{}").expect("write");
             // Same timestamp on every entry: the sort must fall back to the name.
             set_mtime(&path, 1_700_000_000);
         }
-        cache.write("campus-z-2-3-4", b"{}").expect("write");
+        // Placed in the order 2, 1, 3; the three that sort last stay: 2, 3 and the written one.
+        cache.write(&digest(26), b"{}").expect("write");
         let keys = cache.keys();
-        assert!(keys.contains(&"campus-z-2-3-4".to_string()), "{keys:?}");
-        assert!(keys.contains(&"campus-c-2-3-4".to_string()), "{keys:?}");
-        assert!(keys.contains(&"campus-b-2-3-4".to_string()), "{keys:?}");
-        assert!(!keys.contains(&"campus-a-2-3-4".to_string()), "{keys:?}");
+        for index in [2u64, 3, 26] {
+            assert!(keys.contains(&digest(index)), "{keys:?}");
+        }
+        assert!(!keys.contains(&digest(1)), "{keys:?}");
     }
 
-    #[test]
-    fn a_frame_key_rounds_to_hundred_metre_cells() {
-        let frame = Frame {
-            south: 22.475312,
-            west: 113.411999,
-            north: 22.489012,
-            east: 113.420444,
-        };
-        assert_eq!(frame_key(frame), "campus_22475-113412-22489-113420");
-        let near = Frame {
-            south: 22.475301,
-            west: 113.412001,
-            north: 22.489012,
-            east: 113.420444,
-        };
-        assert_eq!(frame_key(near), frame_key(frame));
-        let far = Frame {
-            south: 22.476312,
-            ..frame
-        };
-        assert_ne!(frame_key(far), frame_key(frame));
-    }
-
-    #[test]
-    fn a_negative_half_rounds_up_like_java_not_away_from_zero() {
-        // `Math.round(-0.0005)` is 0; `(-0.5).round()` in Rust is -1.
-        assert_eq!(super::milli(-0.0005), 0);
-        assert_eq!(super::milli(-0.0006), -1);
-        assert_eq!(super::milli(0.0005), 1);
-    }
-
-    /// Where the cache puts `key`, computed through the policy so a test never hard-codes the
-    /// underscore stripping by hand.
+    /// Where the cache puts `key`, computed through the policy.
     fn entry_path(dir: &Path, key: &str) -> PathBuf {
-        let name = KeyPolicy::Slug.file_name(key).expect("a slug key");
+        let name = KeyPolicy::HexDigest.file_name(key).expect("a digest key");
         dir.join(format!("{name}.json"))
     }
 
