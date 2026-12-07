@@ -25,7 +25,7 @@ pub mod series;
 
 use serde::Deserialize;
 
-pub use crate::api::crypto::md5_hex;
+pub use crate::crypto::md5_hex;
 pub use json::{array_of, java_double, java_float, JObj, JVal};
 pub use laps::{laps_of, AnalysisLap};
 pub use packet::{
@@ -33,7 +33,8 @@ pub use packet::{
     original_sign, pace_minutes_per_km, sign_fields, signature, stored_speed, total_ascent,
     weight_of, FivePoint,
 };
-pub use rows::{rows_of, GeoPoint, ReportSample, RowPoint, SegmentClock};
+pub use crate::geo::GeoPoint;
+pub use rows::{rows_of, ReportSample, RowPoint, SegmentClock};
 pub use segments::{
     segments_of, status_of, use_mobility_tools_of, AnalysisSegment, SegmentSettlement,
 };

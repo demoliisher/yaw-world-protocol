@@ -20,7 +20,7 @@ use rand::Rng;
 use std::collections::HashMap as StdHashMap;
 
 /// `SportJniUtils.getSecretKey(5)` — the salt both MD5 chains append verbatim.
-pub const SALT5: &str = crate::api::crypto::SECRET_KEYS[5];
+pub const SALT5: &str = crate::crypto::SECRET_KEYS[5];
 
 /// Number of headers `NativeNetworkCommonHeaders.build()` produces.
 pub const HEADER_COUNT: usize = 23;
@@ -131,7 +131,7 @@ pub fn token_sign_pre_sign(uid: i32, token: &str, time_stamp_ms: u64, salt: &str
 
 /// `md5(timeStamp=<ms>&token=<t>&uid=<n><salt5>)`.
 pub fn token_sign(uid: i32, token: &str, time_stamp_ms: u64, salt: &str) -> String {
-    crate::api::crypto::md5_hex(token_sign_pre_sign(uid, token, time_stamp_ms, salt).as_bytes())
+    crate::crypto::md5_hex(token_sign_pre_sign(uid, token, time_stamp_ms, salt).as_bytes())
 }
 
 /// `md5((origin + "/" + path).replace("https", "http") + salt5)` — `core/Utils.java:259-262`.
@@ -146,7 +146,7 @@ pub fn path_sign(origin: &str, path: &str, salt: &str) -> String {
         format!("/{path}")
     };
     let base = format!("{origin}{path}").replace("https", "http");
-    crate::api::crypto::md5_hex(format!("{base}{salt}").as_bytes())
+    crate::crypto::md5_hex(format!("{base}{salt}").as_bytes())
 }
 
 /// The 23 headers, in `NativeNetworkCommonHeaders.build()` order.
@@ -478,7 +478,7 @@ mod tests {
         // Utils.OooO0Oo does String.replace("https","http") on origin+path before hashing.
         assert_eq!(
             path_sign("https://run.gxapp.iydsj.com", "/x", "s"),
-            crate::api::crypto::md5_hex(b"http://run.gxapp.iydsj.com/xs")
+            crate::crypto::md5_hex(b"http://run.gxapp.iydsj.com/xs")
         );
     }
 

@@ -1,4 +1,8 @@
-//! Plane geometry shared by the track generator (`track.rs`) and the run collector (`collect/`).
+//! Plane geometry shared by the track generator (`track.rs`), the run collector (`collect/`) and
+//! every layer that names a coordinate: `GeoPoint` lives here rather than under `api/report/`
+//! because the data layer (`data/`) and the session layer (`session/checkpoints`) hold points
+//! without reading anything else of the packet, and a data-layer import of the protocol layer
+//! would be a layering inversion.
 //!
 //! The polygon test is a lat/lon ray cast, not a spherical one. At campus scale (a few kilometres)
 //! the equirectangular plane and the sphere answer "is this point inside this ring" the same way
@@ -6,6 +10,54 @@
 //! fence test (`changeInArea`) is planar as well. Both callers must give the same answer for the
 //! same ring, otherwise a generated track could be "inside" while the same coordinates collected
 //! from a receiver are "outside".
+
+/// A GCJ-02 coordinate, in the client's `GeoMath` / `GeoPoint` shape.
+///
+/// `Serialize`/`Deserialize` because it crosses the FFI as `{"latitude":..,"longitude":..}` — the
+/// checkpoint tracker in `session/checkpoints.rs` takes its points this way, and these are the field
+/// names the client's own `GeoPoint` writes.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct GeoPoint {
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
+const EARTH_RADIUS_METERS: f64 = 6_371_008.8;
+
+impl GeoPoint {
+    /// `GeoMath.distanceMeters`: haversine with the clamped intermediate.
+    pub fn distance_meters(self, other: GeoPoint) -> f64 {
+        let lat1 = self.latitude.to_radians();
+        let lat2 = other.latitude.to_radians();
+        let d_lat = lat2 - lat1;
+        let d_lng = (other.longitude - self.longitude).to_radians();
+        let h = (d_lat / 2.0).sin() * (d_lat / 2.0).sin()
+            + lat1.cos() * lat2.cos() * (d_lng / 2.0).sin() * (d_lng / 2.0).sin();
+        2.0 * EARTH_RADIUS_METERS * h.clamp(0.0, 1.0).sqrt().asin()
+    }
+
+    /// `GeoMath.bearingDegrees`: clockwise from north in `[0, 360)`.
+    pub fn bearing_degrees(self, other: GeoPoint) -> f64 {
+        let lat1 = self.latitude.to_radians();
+        let lat2 = other.latitude.to_radians();
+        let d_lng = (other.longitude - self.longitude).to_radians();
+        let y = d_lng.sin() * lat2.cos();
+        let x = lat1.cos() * lat2.sin() - lat1.sin() * lat2.cos() * d_lng.cos();
+        ((y.atan2(x).to_degrees() % 360.0) + 360.0) % 360.0
+    }
+
+    /// `CoordinateTransforms.gcj02ToBd09`.
+    pub fn to_bd09(self) -> GeoPoint {
+        let x_pi = std::f64::consts::PI * 3000.0 / 180.0;
+        let z = (self.longitude * self.longitude + self.latitude * self.latitude).sqrt()
+            + 0.00002 * (self.latitude * x_pi).sin();
+        let theta = self.latitude.atan2(self.longitude) + 0.000003 * (self.longitude * x_pi).cos();
+        GeoPoint {
+            latitude: z * theta.sin() + 0.006,
+            longitude: z * theta.cos() + 0.0065,
+        }
+    }
+}
 
 /// Ray casting over a closed ring whose first vertex is not repeated, on the lat/lon plane.
 ///

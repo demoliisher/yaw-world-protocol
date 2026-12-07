@@ -1,6 +1,8 @@
-//! JNI bridge for Android — exposes the core functions as JNI natives.
+//! JNI bridge for Android — the `.so`'s only real export surface.
 //!
-//! Kotlin side calls `NativeCore.encryptEnvelope(body, channel)` etc.
+//! One `pub extern "C"` per `NativeCore` member, each forwarding a JSON string to the matching
+//! `crate::ffi` function; the naming rule and the Kotlin↔Rust table are documented in `ffi/mod.rs`.
+//! Java signatures are `String name(String requestJson)` unless a comment says otherwise.
 
 #[cfg(feature = "jni-bridge")]
 mod bridge {
@@ -17,24 +19,17 @@ mod bridge {
     }
 
 
-    /// Decrypt a {r,s,v} response with the request wrapper's keyData.
-    /// `requestJson` is {"response":<rsv envelope>,"wrapper":<encrypt wrapper>}.
-    /// Returns {"ok":..,"plaintext":..} or a structured failure.
-    /// Java signature: String decryptEnvelopeWithKey(String requestJson)
-    /// Generate a run track for a fence and its mandatory checkpoints.
-    /// Track generation moved to the yaw-world-running-simulator crate (2026-12-04, the
-    /// degenerate mode covers the fence-only plans this entry used to
-    /// serve). The JNI symbol is gone on purpose: Kotlin's
-    /// `RecordGenViewModel` treats a missing symbol or an `{"error":..}`
-    /// answer the same way and falls back to its own `TrackFabricator`, so
-    /// dropping the entry retires the Rust generator without touching the
-    /// app. A future bridge hands the sim's RunRecord to `rowsFor` instead.
-
+    // Not here on purpose: `simRun` (run track generation) moved to the yaw-world-running-simulator
+    // crate (2026-12-04, its degenerate mode covers the fence-only plans this entry used to serve).
+    // The JNI symbol is gone: Kotlin's `RecordGenViewModel` treats a missing symbol or an
+    // `{"error":..}` answer the same way and falls back to its own `TrackFabricator`, so dropping
+    // the entry retired the Rust generator without touching the app. A future bridge hands the
+    // sim's RunRecord to `rowsFor` instead.
 
     /// Build the upload packet of `runnings/save/record` for one run.
     /// `requestJson` is `{"rrid":..,"salt5":..,"input":<ReportInput>}` — the same document the
-    /// C ABI's `campus_build_run_packet` takes, and the same implementation (ffi.rs is the only
-    /// copy). Returns the packet JSON (`body`, `envelope`, `runData`, the signature trio, the
+    /// `ffi::build_run_packet_json` takes — the one implementation of the packet (`ffi/protocol.rs`
+    /// is the only copy). Returns the packet JSON (`body`, `envelope`, `runData`, the signature trio, the
     /// derived scalars), or `{"error":..}` when the input is not a report.
     ///
     /// A string the JVM cannot hand over as UTF-8 (a label with a character outside the BMP is
@@ -56,7 +51,7 @@ mod bridge {
     }
 
     /// Send one gateway call and return the opened answer.
-    /// Same input and the same implementation as the C ABI's `campus_api_call`; the answer is
+    /// The request and the answer are both formed in `ffi::api_call_json`; the answer is
     /// `{"endpoint","ok","status","error","message","dataJson","raw","decrypted"}`, with
     /// `status` 0 for a transport failure and `{"error":..}` for input the core cannot use.
     /// Java signature: String apiCall(String requestJson)
@@ -71,7 +66,7 @@ mod bridge {
     }
 
     /// Send one password login and hand back the session the answer describes.
-    /// Same input and the same implementation as the C ABI's `campus_login`: `{"session":<the
+    /// `ffi::login_json` — `{"session":<the
     /// anonymous session>,"account":..,"password":..,"loginType":1,"uuid":..}`, and the
     /// answer is `{"request","result","session","sessionError"}`. The body, the `Authorization`
     /// header and both envelopes are built in core, so the app never composes a login request.
@@ -87,7 +82,7 @@ mod bridge {
     }
 
     /// PUT one presigned OBS object.
-    /// Same input and the same implementation as the C ABI's `campus_obs_put`:
+    /// `ffi::obs_put_json` —
     /// `{"url","headers","body"}` in, `{"status","body","location","failure"}` out.
     /// Java signature: String obsPut(String requestJson)
     #[no_mangle]
@@ -101,7 +96,7 @@ mod bridge {
     }
 
     /// Read one run's OBS track object and decode it into renderer-ready series.
-    /// Same input and output as the C ABI's `campus_obs_run_read`: the OBS form
+    /// `ffi::obs_run_read_json`: the OBS form
     /// GETs the presigned URL, the legacy `jsonFromObs = 0` detail form needs no
     /// network. A missing or refused ticket comes back as `{"error":…}`.
     /// Java signature: String obsRunRead(String requestJson)
@@ -112,11 +107,11 @@ mod bridge {
         request: JString,
     ) -> jstring {
         let input = input_str(&mut env, &request);
-        jstr(&mut env, &crate::api::obs_read::run_read_json(&input))
+        jstr(&mut env, &crate::ffi::obs_run_read_json(&input))
     }
 
     /// The `obs/temporary/url` request body for a **Get** ticket over one run object.
-    /// Same input and output as the C ABI's `campus_obs_read_ticket_body`:
+    /// `ffi::obs_read_ticket_body_json` —
     /// `{"startTime":<ms>,"uuid":"…","sportType":1}` (or `{"objectKey":…}`) in,
     /// the body string out.
     /// Java signature: String obsReadTicketBody(String requestJson)
@@ -132,7 +127,7 @@ mod bridge {
 
 
     /// The run domain's per-request body signature.
-    /// Same input and the same implementation as the C ABI's `campus_path_sign`:
+    /// `ffi::path_sign_json` —
     /// `{"path","origin"?,"salt"?}` in, `{"sign"}` out.
     /// Java signature: String pathSign(String requestJson)
     #[no_mangle]
@@ -157,7 +152,7 @@ mod bridge {
         request: JString,
     ) -> jstring {
         let input = input_str(&mut env, &request);
-        jstr(&mut env, &crate::collect::begin_json(&input))
+        jstr(&mut env, &crate::ffi::begin_json(&input))
     }
 
     /// Rebuild the live run from a persisted session (process death). Same document as the stored
@@ -171,7 +166,7 @@ mod bridge {
         request: JString,
     ) -> jstring {
         let input = input_str(&mut env, &request);
-        jstr(&mut env, &crate::collect::restore_json(&input))
+        jstr(&mut env, &crate::ffi::restore_json(&input))
     }
 
     /// Judge one fix. The document is `{"nowElapsedMillis","lat","lng","timestampMillis",
@@ -186,7 +181,7 @@ mod bridge {
         request: JString,
     ) -> jstring {
         let input = input_str(&mut env, &request);
-        jstr(&mut env, &crate::collect::fix_json(&input))
+        jstr(&mut env, &crate::ffi::fix_json(&input))
     }
 
     /// One tick of the run clock: `{"nowElapsedMillis","nowWallMillis","stepsSoFar",
@@ -200,7 +195,7 @@ mod bridge {
         request: JString,
     ) -> jstring {
         let input = input_str(&mut env, &request);
-        jstr(&mut env, &crate::collect::tick_json(&input))
+        jstr(&mut env, &crate::ffi::tick_json(&input))
     }
 
     /// A screen on/off broadcast: `{"screenOff":bool,"nowWallMillis":..}`. The row column it
@@ -213,7 +208,7 @@ mod bridge {
         request: JString,
     ) -> jstring {
         let input = input_str(&mut env, &request);
-        jstr(&mut env, &crate::collect::screen_state_json(&input))
+        jstr(&mut env, &crate::ffi::screen_state_json(&input))
     }
 
     /// Freeze the run clock: `{"nowElapsedMillis":..}` in, the snapshot out.
@@ -225,7 +220,7 @@ mod bridge {
         request: JString,
     ) -> jstring {
         let input = input_str(&mut env, &request);
-        jstr(&mut env, &crate::collect::pause_json(&input))
+        jstr(&mut env, &crate::ffi::pause_json(&input))
     }
 
     /// Continue a paused run; the paused span is not counted.
@@ -237,7 +232,7 @@ mod bridge {
         request: JString,
     ) -> jstring {
         let input = input_str(&mut env, &request);
-        jstr(&mut env, &crate::collect::resume_json(&input))
+        jstr(&mut env, &crate::ffi::resume_json(&input))
     }
 
     /// End the run; the answer is the final snapshot (`distanceMeters` and the run clock are what
@@ -250,12 +245,12 @@ mod bridge {
         request: JString,
     ) -> jstring {
         let input = input_str(&mut env, &request);
-        jstr(&mut env, &crate::collect::finish_json(&input))
+        jstr(&mut env, &crate::ffi::finish_json(&input))
     }
 
     /// The normalized school-name digest used as a cache key.
     /// `requestJson` is `{"name":".."}`; answers `{"normalized","digest"}`. Same
-    /// implementation as the C ABI's `campus_data_school_key`.
+    /// implementation as `ffi::school_key_json`.
     /// Java signature: String schoolKey(String requestJson)
     #[no_mangle]
     pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_schoolKey(

@@ -6,7 +6,7 @@
 //! migration answer `jsonFromObs: 0` with `allLocJson` filled in and no ticket needed.
 //!
 //! The module is transport-free at its core: [`run_read_with`] takes a [`HttpClient`], so tests
-//! inject a stub and the FFI/JNI wrappers pass [`UreqHttpClient`].
+//! inject a stub and the only wired-up caller is `ffi::obs_run_read_json`.
 
 use serde_json::json;
 
@@ -122,6 +122,8 @@ impl RunRead {
     }
 }
 
+/// Read one run's track object back: JSON in, `RunRead` out as JSON.
+///
 /// Input JSON (either form):
 ///
 /// 1. `{"ticket": <obsTicket data as received>, "objectKey": "run_data/…/uuid.json"}` — or
@@ -132,11 +134,9 @@ impl RunRead {
 /// Output JSON: `RunRead::to_json`, or `{"error":"…"}`. A ticket is the raw `data` member of the
 /// obsTicket answer (object with `signedUrl` + `actualSignedRequestHeaders`, or a bare URL string)
 /// — the same shapes the write path's ticket parser accepts.
-pub fn run_read_json(input: &str) -> String {
-    run_read_with(&crate::http::UreqHttpClient::new(), input)
-}
-
-/// Injectable-transport body of [`run_read_json`].
+///
+/// The transport is injected here; `ffi::obs_run_read_json` is the export wired to the real
+/// client, the same pair the write path uses.
 pub fn run_read_with(client: &dyn HttpClient, input: &str) -> String {
     let request: serde_json::Value = match serde_json::from_str(input) {
         Ok(value) => value,

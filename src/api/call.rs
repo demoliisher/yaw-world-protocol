@@ -253,7 +253,7 @@ fn seal(body: &str, debug: bool) -> (envelope::Envelope, EnvelopeSeal) {
 /// the base64 of the body. Only public core pieces are used; `k` stays sealed for the server.
 fn opens_to(key: &str, sealed: &envelope::Envelope, body: &str, wrapper: &str) -> bool {
     use base64::{engine::general_purpose::STANDARD, Engine};
-    if crate::api::crypto::md5_hex(wrapper.as_bytes()) != sealed.h {
+    if crate::crypto::md5_hex(wrapper.as_bytes()) != sealed.h {
         return false;
     }
     let Some(key_bytes) = key.as_bytes().get(..16) else {
@@ -366,7 +366,7 @@ fn open_with_fields(
         &fields[order[2]],
         &fields[order[3]],
     );
-    let hex = crate::api::crypto::hex_encode(&key);
+    let hex = crate::crypto::hex_encode(&key);
     crate::api::crypto::decrypt_response_with_key(&sealed.r, &hex)
 }
 
@@ -1223,7 +1223,7 @@ mod tests {
         assert_eq!(envelope.h.len(), 32);
         // The plaintext is the Gson map of the 23 headers, and it is what the envelope hashes.
         assert_eq!(
-            crate::api::crypto::md5_hex(prepared.header_sign_plaintext.as_bytes()).len(),
+            crate::crypto::md5_hex(prepared.header_sign_plaintext.as_bytes()).len(),
             32
         );
         assert!(prepared
@@ -1352,7 +1352,7 @@ mod tests {
             "timeStamp": 1,
         })
         .to_string();
-        let r = STANDARD.encode(crate::api::crypto::aes128_cbc_encrypt(
+        let r = STANDARD.encode(crate::crypto::aes128_cbc_encrypt(
             key,
             &[0u8; 16],
             inner.as_bytes(),

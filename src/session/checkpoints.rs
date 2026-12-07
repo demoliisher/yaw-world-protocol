@@ -21,7 +21,7 @@
 //! returns what changed; the caller owns the location subscription, the persistence and the
 //! messages. That is what makes the whole file a `cargo test` subject.
 
-use crate::api::report::GeoPoint;
+use crate::geo::GeoPoint;
 use serde::{Deserialize, Serialize};
 
 /// `CHECKPOINT_RADIUS_METERS`: the pass radius when the server sends none, in metres.

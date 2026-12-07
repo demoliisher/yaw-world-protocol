@@ -20,7 +20,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::Frame;
-use crate::api::report::GeoPoint;
+use crate::geo::GeoPoint;
 
 /// One school's road network.
 #[derive(Debug, Clone, PartialEq, Serialize)]

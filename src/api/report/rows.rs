@@ -12,6 +12,8 @@
 
 use serde::Deserialize;
 
+use crate::geo::GeoPoint;
+
 use super::json::{JObj, JVal};
 use super::{
     bd_a_of, dex_round2, format_gain_time, row_avg_speed_meters_per_second,
@@ -27,54 +29,6 @@ fn location_type_gps() -> i32 {
 
 fn one() -> i32 {
     1
-}
-
-/// A GCJ-02 coordinate, in the client's `GeoMath` / `GeoPoint` shape.
-///
-/// `Serialize`/`Deserialize` because it crosses the FFI as `{"latitude":..,"longitude":..}` — the
-/// checkpoint tracker in `session/checkpoints.rs` takes its points this way, and these are the field
-/// names the client's own `GeoPoint` writes.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct GeoPoint {
-    pub latitude: f64,
-    pub longitude: f64,
-}
-
-const EARTH_RADIUS_METERS: f64 = 6_371_008.8;
-
-impl GeoPoint {
-    /// `GeoMath.distanceMeters`: haversine with the clamped intermediate.
-    pub fn distance_meters(self, other: GeoPoint) -> f64 {
-        let lat1 = self.latitude.to_radians();
-        let lat2 = other.latitude.to_radians();
-        let d_lat = lat2 - lat1;
-        let d_lng = (other.longitude - self.longitude).to_radians();
-        let h = (d_lat / 2.0).sin() * (d_lat / 2.0).sin()
-            + lat1.cos() * lat2.cos() * (d_lng / 2.0).sin() * (d_lng / 2.0).sin();
-        2.0 * EARTH_RADIUS_METERS * h.clamp(0.0, 1.0).sqrt().asin()
-    }
-
-    /// `GeoMath.bearingDegrees`: clockwise from north in `[0, 360)`.
-    pub fn bearing_degrees(self, other: GeoPoint) -> f64 {
-        let lat1 = self.latitude.to_radians();
-        let lat2 = other.latitude.to_radians();
-        let d_lng = (other.longitude - self.longitude).to_radians();
-        let y = d_lng.sin() * lat2.cos();
-        let x = lat1.cos() * lat2.sin() - lat1.sin() * lat2.cos() * d_lng.cos();
-        ((y.atan2(x).to_degrees() % 360.0) + 360.0) % 360.0
-    }
-
-    /// `CoordinateTransforms.gcj02ToBd09`.
-    pub fn to_bd09(self) -> GeoPoint {
-        let x_pi = std::f64::consts::PI * 3000.0 / 180.0;
-        let z = (self.longitude * self.longitude + self.latitude * self.latitude).sqrt()
-            + 0.00002 * (self.latitude * x_pi).sin();
-        let theta = self.latitude.atan2(self.longitude) + 0.000003 * (self.longitude * x_pi).cos();
-        GeoPoint {
-            latitude: z * theta.sin() + 0.006,
-            longitude: z * theta.cos() + 0.0065,
-        }
-    }
 }
 
 /// One accepted GPS fix: `TrackSample` in `app/.../data/run/track/TrackSample.kt`; only the
@@ -506,8 +460,8 @@ mod tests {
         assert!((metres - 100.0).abs() < 0.5, "{metres}");
     }
 
-    /// The bit-level haversine oracle pair is pinned once, in `core/src/ffi.rs`
-    /// (`the_pinned_pair_keeps_its_haversine_bits`, through the `geo_distance` export).
+    /// The bit-level haversine oracle pair was pinned once, in the retired C ABI's `geo_distance`
+    /// export (`the_pinned_pair_keeps_its_haversine_bits`).
     #[test]
     fn bearing_is_clockwise_from_north() {
         let origin = GeoPoint {

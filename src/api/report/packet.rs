@@ -11,7 +11,7 @@ use std::io::Write;
 use base64::Engine;
 
 use super::json::{JObj, JVal};
-use super::rows::GeoPoint;
+use crate::geo::GeoPoint;
 use super::{
     bd_a_of, ceil2, decimal_round_half_up, format_object_hour, median3, ReportInput,
     ERROR_CODE_UNCHECKED, OBJECT_PREFIX,

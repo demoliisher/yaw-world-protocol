@@ -36,6 +36,9 @@
 pub mod sampler;
 pub mod score;
 
+/// Process-wide state, for the bridge only: a plain library user drives [`Collector`] values and
+/// keeps the slot itself.
+#[cfg(feature = "jni-bridge")]
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -674,126 +677,22 @@ impl Collector {
 /// One process hosts one run. The client is a single-activity app with a single foreground
 /// service, and every entry point is called from the main thread, so a single slot is the whole
 /// contract: there is no session lookup and no way for two runs to write each other's state.
+///
+/// Gated on the bridge on purpose: the slot is the process host's, not the engine's. Without
+/// `jni-bridge` this module is a pure `Collector` value and no global exists.
+#[cfg(feature = "jni-bridge")]
 static SESSION: OnceLock<Mutex<Option<Collector>>> = OnceLock::new();
 
-fn session() -> MutexGuard<'static, Option<Collector>> {
+/// The live run, or `None` before `begin` / after a process death.
+///
+/// [`live_run`] is `pub(crate)` so `ffi::run` can frame the requests; nothing outside the crate
+/// can reach the state itself.
+#[cfg(feature = "jni-bridge")]
+pub(crate) fn live_run() -> MutexGuard<'static, Option<Collector>> {
     SESSION
         .get_or_init(|| Mutex::new(None))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn error(message: impl AsRef<str>) -> String {
-    serde_json::json!({ "error": message.as_ref() }).to_string()
-}
-
-fn answer<T: Serialize>(value: &T) -> String {
-    serde_json::to_string(value).unwrap_or_else(|cause| error(format!("collector: {cause}")))
-}
-
-fn refused(what: &str, cause: serde_json::Error) -> String {
-    error(format!("collector {what}: {cause}"))
-}
-
-/// Start a run: `{"nowElapsedMillis","nowWallMillis","timeIntervalSeconds"?,"fence"?}` in, a
-/// [`Snapshot`] out.
-pub fn begin_json(input: &str) -> String {
-    let request: BeginRequest = match serde_json::from_str(input) {
-        Ok(value) => value,
-        Err(cause) => return refused("begin", cause),
-    };
-    let mut guard = session();
-    let mut collector = Collector::new();
-    collector.begin(&request);
-    let snapshot = collector.snapshot();
-    *guard = Some(collector);
-    answer(&snapshot)
-}
-
-/// Rebuild the live run after a process death; the persisted session in, a [`Snapshot`] out.
-pub fn restore_json(input: &str) -> String {
-    let request: RestoreRequest = match serde_json::from_str(input) {
-        Ok(value) => value,
-        Err(cause) => return refused("restore", cause),
-    };
-    let mut guard = session();
-    let mut collector = Collector::new();
-    collector.restore(&request);
-    let snapshot = collector.snapshot();
-    *guard = Some(collector);
-    answer(&snapshot)
-}
-
-/// Judge one fix; a [`FixAnswer`] out.
-pub fn fix_json(input: &str) -> String {
-    let request: FixRequest = match serde_json::from_str(input) {
-        Ok(value) => value,
-        Err(cause) => return refused("fix", cause),
-    };
-    let mut guard = session();
-    match guard.as_mut() {
-        Some(collector) => answer(&collector.fix(&request)),
-        None => error("collector fix: no run"),
-    }
-}
-
-/// One tick of the run clock; a [`TickAnswer`] out.
-pub fn tick_json(input: &str) -> String {
-    let request: TickRequest = match serde_json::from_str(input) {
-        Ok(value) => value,
-        Err(cause) => return refused("tick", cause),
-    };
-    let mut guard = session();
-    match guard.as_mut() {
-        Some(collector) => answer(&collector.tick(&request)),
-        None => error("collector tick: no run"),
-    }
-}
-
-/// A screen on/off broadcast; a [`Snapshot`] out.
-pub fn screen_state_json(input: &str) -> String {
-    let request: ScreenStateRequest = match serde_json::from_str(input) {
-        Ok(value) => value,
-        Err(cause) => return refused("screenState", cause),
-    };
-    let mut guard = session();
-    match guard.as_mut() {
-        Some(collector) => {
-            collector.screen_state(&request);
-            answer(&collector.snapshot())
-        }
-        None => error("collector screenState: no run"),
-    }
-}
-
-fn clock_command(input: &str, what: &str, mut apply: impl FnMut(&mut Collector, i64)) -> String {
-    let request: NowRequest = match serde_json::from_str(input) {
-        Ok(value) => value,
-        Err(cause) => return refused(what, cause),
-    };
-    let mut guard = session();
-    match guard.as_mut() {
-        Some(collector) => {
-            apply(collector, request.now_elapsed_millis);
-            answer(&collector.snapshot())
-        }
-        None => error(format!("collector {what}: no run")),
-    }
-}
-
-/// Freeze the run clock.
-pub fn pause_json(input: &str) -> String {
-    clock_command(input, "pause", |collector, now| collector.pause(now))
-}
-
-/// Continue a paused run; the paused span is not counted.
-pub fn resume_json(input: &str) -> String {
-    clock_command(input, "resume", |collector, now| collector.resume(now))
-}
-
-/// End the run and hand back its final [`Snapshot`].
-pub fn finish_json(input: &str) -> String {
-    clock_command(input, "finish", |collector, now| collector.finish(now))
 }
 
 #[cfg(test)]
@@ -1268,22 +1167,5 @@ mod tests {
         assert_eq!(snapshot.sample_count, 0);
         assert_eq!(snapshot.distance_meters, 0.0);
         assert_eq!(snapshot.window_rows, 0);
-    }
-
-    #[test]
-    fn the_json_surface_refuses_a_broken_document_and_answers_a_real_one() {
-        assert!(begin_json("{").contains("error"));
-        let started = begin_json(
-            r#"{"nowElapsedMillis":1000,"nowWallMillis":1700000000000,"timeIntervalSeconds":0}"#,
-        );
-        assert!(started.contains(r#""status":"RUNNING""#), "{started}");
-        let row = fix_json(
-            r#"{"nowElapsedMillis":6000,"lat":30.5,"lng":114.4,"timestampMillis":1700000000000,
-                "accuracyMeters":5.0,"satellites":9,"provider":"gps",
-                "speedMetersPerSecond":3.0}"#,
-        );
-        assert!(row.contains(r#""rowType":0"#), "{row}");
-        let finished = finish_json(r#"{"nowElapsedMillis":60000}"#);
-        assert!(finished.contains(r#""status":"FINISHED""#), "{finished}");
     }
 }

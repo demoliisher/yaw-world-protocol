@@ -3,9 +3,9 @@
 //!
 //! Five things the Kotlin client decides in `data/` become functions here: the school-name digest
 //! the manifest is keyed by (`school_key`), the GeoJSON → road network parse (`school_roads`), the
-//! reverse-geocoding *responses* the upload's `address` comes from (`geocode`), the packet's
-//! kilocalories (`calorie`), and the answered-body container shape (`entity`, behind
-//! `campus_entity_decode`). The cache underneath them (`cache`) is the one from
+//! reverse-geocoding *responses* the upload's `address` comes from (`address`), the packet's
+//! kilocalories (`calorie`), and the answered-body container shape (`entity`). The cache underneath
+//! them (`cache`) is the one from
 //! `data/location/KeyedFileCache.kt`, byte for byte on disk.
 //!
 //! **The caller owns every path.** No function here creates a directory, chooses a root, or
@@ -27,14 +27,14 @@
 //!
 //! The Kotlin classes these were ported from, and what stayed behind, are listed per module.
 
+pub mod address;
 pub mod cache;
 pub mod calorie;
 pub mod entity;
-pub mod geocode;
 pub mod school_key;
 pub mod school_roads;
 
-use crate::api::report::GeoPoint;
+use crate::geo::GeoPoint;
 use serde::Serialize;
 
 /// A latitude/longitude box around a campus; `CampusRoads.Frame` in the client.

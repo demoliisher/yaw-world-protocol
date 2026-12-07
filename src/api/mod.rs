@@ -5,8 +5,9 @@
 //! - [`endpoints`] is data: paths, methods, and the four `@ApiCrypto` policy flags.
 //! - [`call`] is the pipeline: 23 common headers, `tokenSign`, `headerSign`, body envelope,
 //!   the response branches (`{r,s,v}`, Base64 of JSON, plain JSON), and the login body builders.
-//! - [`crypto`] is the envelope cryptography: AES-128-CBC, RSA key wrap, the libnetseckit KDF
-//!   port, and the md5/sha256/hex helpers every layer of the protocol uses.
+//! - [`crypto`] is the envelope cryptography: the netseckit {d,h,k,p,t} seal, the {r,s,v}
+//!   response decrypt and the libnetseckit KDF port. The hash/AES/RSA primitives underneath are
+//!   the crate-wide base [`crate::crypto`], shared with the data and session layers.
 //! - [`envelope`] is the `{d,h,k,p,t}` wire shape.
 //! - [`headers`] builds the 23 common headers and the two signatures.
 //! - [`obs_read`] reads the OBS track object back (ticket, signed URL, per-column gzip+Base64).

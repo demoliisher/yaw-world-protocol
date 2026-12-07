@@ -45,7 +45,7 @@ pub const HASH_CHARS: usize = 7;
 /// normalization — cut to [`HASH_CHARS`]. See the module docs for why this is not
 /// [`crate::data::school_key::digest_of`].
 pub fn mod_hash(school: &str) -> String {
-    crate::api::crypto::sha256_hex(school.as_bytes()).chars().take(HASH_CHARS).collect()
+    crate::crypto::sha256_hex(school.as_bytes()).chars().take(HASH_CHARS).collect()
 }
 
 /// One fetched ref step: the manifest lookup and the file download behind one call.

@@ -1,4 +1,4 @@
-//! Reverse geocoding: build one request, send it, hand the response to `data::geocode` to read.
+//! Reverse geocoding: build one request, send it, hand the response to `data::address` to read.
 //!
 //! ## One request per call, on purpose
 //!
@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::data::geocode;
+use crate::data::address;
 use crate::http::{HttpClient, HttpRequest};
 use crate::source::{fetch_text, SourceError, NOMINATIM_USER_AGENT};
 
@@ -87,13 +87,13 @@ pub fn amap_reverse(
     if key.trim().is_empty() {
         return Err(SourceError::Transport("no amap key".into()));
     }
-    if !geocode::usable_coordinate(latitude, longitude) {
+    if !address::usable_coordinate(latitude, longitude) {
         return Err(SourceError::Transport(
             "coordinate outside the official gate".into(),
         ));
     }
     let text = fetch_text(client, &amap_request(key, latitude, longitude, budget))?;
-    Ok(geocode::amap_city(parse_object(&text).as_ref()))
+    Ok(address::amap_city(parse_object(&text).as_ref()))
 }
 
 /// One Nominatim reverse-geocode request. Empty string when Nominatim could not name the place.
@@ -105,16 +105,16 @@ pub fn nominatim_reverse(
     longitude: f64,
     budget: Duration,
 ) -> Result<String, SourceError> {
-    if !geocode::usable_coordinate(latitude, longitude) {
+    if !address::usable_coordinate(latitude, longitude) {
         return Err(SourceError::Transport(
             "coordinate outside the official gate".into(),
         ));
     }
     let text = fetch_text(client, &nominatim_request(latitude, longitude, budget))?;
-    Ok(geocode::nominatim_city(parse_object(&text).as_ref()))
+    Ok(address::nominatim_city(parse_object(&text).as_ref()))
 }
 
-/// A body that parses into a JSON object, or `None`. `data::geocode` takes `Option<&Value>` and
+/// A body that parses into a JSON object, or `None`. `data::address` takes `Option<&Value>` and
 /// answers `""` for `None`, so a broken body needs no separate error path here.
 fn parse_object(text: &str) -> Option<Value> {
     serde_json::from_str::<Value>(text).ok().filter(Value::is_object)

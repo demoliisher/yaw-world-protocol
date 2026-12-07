@@ -24,7 +24,7 @@
 //! - `sid`: the semester id. `api/v41/running/getPersonalSemesterInfo` and
 //!   `api/v70230/runnings/records` are useless without it; `sid: 0` reads as the all-semester
 //!   view. It arrives as `semesterInfoModel.sid` of `api/v77/home/page`
-//!   (the `HOME_PAGE` row; `campus_home_sid` in `ffi.rs`).
+//!   (the `HOME_PAGE` row; [`fetch_home_sid`](crate::api::fetch_home_sid) is the call).
 //! - `server`: the per-account gateway host when login answers one. `None` means the default
 //!   [`DEFAULT_BASE_URL`].
 //!
