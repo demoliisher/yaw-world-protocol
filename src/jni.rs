@@ -498,4 +498,163 @@ mod bridge {
             Err(message) => jstr(&mut env, &crate::ffi::err(&message)),
         }
     }
+
+    /// The history page's per-record credited stats: the loaded record list in, every record's
+    /// credited mileage and validity out — see `ffi::history_table_json`.
+    /// Java signature: String historyTable(String requestJson)
+    #[no_mangle]
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_historyTable(
+        mut env: JNIEnv,
+        _class: JClass,
+        request: JString,
+    ) -> jstring {
+        let input = input_str(&mut env, &request);
+        jstr(&mut env, &crate::ffi::history_table_json(&input))
+    }
+
+    /// The "already credited today" number the sim page's preview subtracts from the daily cap —
+    /// see `ffi::credited_today_json`.
+    /// Java signature: String creditedToday(String requestJson)
+    #[no_mangle]
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_creditedToday(
+        mut env: JNIEnv,
+        _class: JClass,
+        request: JString,
+    ) -> jstring {
+        let input = input_str(&mut env, &request);
+        jstr(&mut env, &crate::ffi::credited_today_json(&input))
+    }
+
+    /// The mod's two admission verdicts for one start moment — see `ffi::mod_covers_json`.
+    /// Java signature: String modCovers(String requestJson)
+    #[no_mangle]
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_modCovers(
+        mut env: JNIEnv,
+        _class: JClass,
+        request: JString,
+    ) -> jstring {
+        let input = input_str(&mut env, &request);
+        jstr(&mut env, &crate::ffi::mod_covers_json(&input))
+    }
+
+    /// The run-completion verdicts — see `ffi::run_verdict_json`.
+    /// Java signature: String runVerdict(String requestJson)
+    #[no_mangle]
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_runVerdict(
+        mut env: JNIEnv,
+        _class: JClass,
+        request: JString,
+    ) -> jstring {
+        let input = input_str(&mut env, &request);
+        jstr(&mut env, &crate::ffi::run_verdict_json(&input))
+    }
+
+    /// The stored run → the packet, with the minted snapshot carried alongside — see
+    /// `ffi::saved_run_packet_json`.
+    /// Java signature: String savedRunPacket(String requestJson)
+    #[no_mangle]
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_savedRunPacket(
+        mut env: JNIEnv,
+        _class: JClass,
+        request: JString,
+    ) -> jstring {
+        let input = input_str(&mut env, &request);
+        jstr(&mut env, &crate::ffi::saved_run_packet_json(&input))
+    }
+
+    /// The five-checkpoint request with its point table — see `ffi::five_point_json`.
+    /// Java signature: String fivePoint(String requestJson)
+    #[no_mangle]
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_fivePoint(
+        mut env: JNIEnv,
+        _class: JClass,
+        request: JString,
+    ) -> jstring {
+        let input = input_str(&mut env, &request);
+        jstr(&mut env, &crate::ffi::five_point_json(&input))
+    }
+
+    /// The `runModePolicy` read with its rule table — see `ffi::run_policy_json`.
+    /// Java signature: String runPolicy(String requestJson)
+    #[no_mangle]
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_runPolicy(
+        mut env: JNIEnv,
+        _class: JClass,
+        request: JString,
+    ) -> jstring {
+        let input = input_str(&mut env, &request);
+        jstr(&mut env, &crate::ffi::run_policy_json(&input))
+    }
+
+    /// The write path's presigned-PUT ticket body — see `ffi::obs_put_ticket_body_json`.
+    /// Java signature: String obsPutTicketBody(String requestJson)
+    #[no_mangle]
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_obsPutTicketBody(
+        mut env: JNIEnv,
+        _class: JClass,
+        request: JString,
+    ) -> jstring {
+        let input = input_str(&mut env, &request);
+        jstr(&mut env, &crate::ffi::obs_put_ticket_body_json(&input))
+    }
+
+    /// The `obs/temporary/url` data → the ticket — see `ffi::obs_ticket_parse_json`.
+    /// Java signature: String obsTicketParse(String requestJson)
+    #[no_mangle]
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_obsTicketParse(
+        mut env: JNIEnv,
+        _class: JClass,
+        request: JString,
+    ) -> jstring {
+        let input = input_str(&mut env, &request);
+        jstr(&mut env, &crate::ffi::obs_ticket_parse_json(&input))
+    }
+
+    /// The record detail's form table — see `ffi::record_detail_form_json`.
+    /// Java signature: String recordDetailForm(String requestJson)
+    #[no_mangle]
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_recordDetailForm(
+        mut env: JNIEnv,
+        _class: JClass,
+        request: JString,
+    ) -> jstring {
+        let input = input_str(&mut env, &request);
+        jstr(&mut env, &crate::ffi::record_detail_form_json(&input))
+    }
+
+    /// The history list's form table with the credited verdicts — see `ffi::history_form_json`.
+    /// Java signature: String historyForm(String requestJson)
+    #[no_mangle]
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_historyForm(
+        mut env: JNIEnv,
+        _class: JClass,
+        request: JString,
+    ) -> jstring {
+        let input = input_str(&mut env, &request);
+        jstr(&mut env, &crate::ffi::history_form_json(&input))
+    }
+
+    /// The semester card's form table — see `ffi::semester_card_json`.
+    /// Java signature: String semesterCard(String requestJson)
+    #[no_mangle]
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_semesterCard(
+        mut env: JNIEnv,
+        _class: JClass,
+        request: JString,
+    ) -> jstring {
+        let input = input_str(&mut env, &request);
+        jstr(&mut env, &crate::ffi::semester_card_json(&input))
+    }
+
+    /// The fence rings → the `geoFencesJson` blob — see `ffi::geo_fences_json`.
+    /// Java signature: String geoFencesJson(String requestJson)
+    #[no_mangle]
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_geoFencesJson(
+        mut env: JNIEnv,
+        _class: JClass,
+        request: JString,
+    ) -> jstring {
+        let input = input_str(&mut env, &request);
+        jstr(&mut env, &crate::ffi::geo_fences_json(&input))
+    }
 }

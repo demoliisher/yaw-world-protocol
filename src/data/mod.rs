@@ -29,10 +29,12 @@
 
 pub mod cache;
 pub mod calorie;
+pub mod credited;
 pub mod entity;
 pub mod geocode;
 pub mod school_key;
 pub mod school_roads;
+pub mod verdict;
 
 use crate::api::report::GeoPoint;
 use serde::Serialize;

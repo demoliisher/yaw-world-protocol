@@ -42,6 +42,65 @@ impl FivePoint {
     }
 }
 
+/// One fence ring as the caller sends it (`RunFence`): the GCJ-02 boundary plus the bare pair
+/// the server itself delivered, kept so the blob quotes the server's numbers instead of a
+/// re-conversion of them.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FenceDoc {
+    pub id: i64,
+    #[serde(default)]
+    pub name: String,
+    pub points: Vec<GeoPoint>,
+    #[serde(default)]
+    pub bare_points: Vec<GeoPoint>,
+}
+
+/// `RunGeoFences.json`: `SportRecord.geoFencesJson`, the blob the official app posts back with
+/// `save/record` — `[{distance, id, name, points[{glat, glng, lat, lng}]}]` in declaration
+/// order, every vertex carrying both datums (`glat/glng` GCJ-02, `lat/lng` the bare pair).
+/// A vertex that arrived with only the GCJ pair gets its `lat/lng` backfilled from
+/// `gcj02ToBd09`; the server re-reads this field when it checks the run.
+pub fn fences_blob(fences: &[FenceDoc]) -> String {
+    if fences.is_empty() {
+        return String::new();
+    }
+    let rows: Vec<String> = fences
+        .iter()
+        .map(|fence| {
+            let mut points = Vec::with_capacity(fence.points.len());
+            for (index, gcj) in fence.points.iter().enumerate() {
+                // The bare pair wins when it is a usable BD-09 coordinate, the way the client
+                // took the server's own numbers; a backfill is for a ring received GCJ-only.
+                let bare = fence
+                    .bare_points
+                    .get(index)
+                    .copied()
+                    .filter(|bare| bare.latitude.is_finite() && bare.longitude.is_finite())
+                    .unwrap_or_else(|| gcj.to_bd09());
+                let mut row = JObj::new();
+                row.put("glat", JVal::F64(gcj.latitude))
+                    .put("glng", JVal::F64(gcj.longitude))
+                    .put("lat", JVal::F64(bare.latitude))
+                    .put("lng", JVal::F64(bare.longitude));
+                points.push(row.to_json());
+            }
+            let mut fence_row = JObj::new();
+            // `GeoFencesBean.distance`: the official client only reads it to sort and never
+            // sets it, so it stays the field default of 0.
+            fence_row
+                .put("distance", JVal::F64(0.0))
+                .put("id", JVal::Int(fence.id))
+                .put("name", JVal::Str(fence.name.clone()))
+                .put("points", JVal::Raw(format!("[{}]", points.join(","))));
+            fence_row.to_json()
+        })
+        .collect();
+    // Gson's `JsonArray.toString()` separators are bare commas: the blob is stored in the
+    // record and posted back, and the official client wrote it with Gson.
+    format!("[{}]", rows.join(","))
+}
+
 /// `paceMinutesPerKm`: whole-run pace in minutes per kilometre, unrounded.
 pub fn pace_minutes_per_km(distance_meters: f64, duration_seconds: i64) -> f64 {
     if distance_meters <= 0.0 || duration_seconds <= 0 {
@@ -245,6 +304,14 @@ fn to_lower(c: char) -> char {
 
 /// `PointJsonEntity` with its `fivePointJson` holding the Gson text of the checkpoint list.
 pub fn five_point_container(input: &ReportInput) -> String {
+    // The fence blob: a caller that holds the server's own stored blob keeps sending
+    // `geoFencesJson` (quoting the server's numbers beats re-converting them); one that has the
+    // rings sends them as `fences` and the blob is built here.
+    let geo_fences_json = if input.fences.is_empty() {
+        input.geo_fences_json.clone()
+    } else {
+        fences_blob(&input.fences)
+    };
     let mut container = JObj::new();
     container
         .put("fivePointJson", JVal::Str(five_points_json(input)))
@@ -252,7 +319,7 @@ pub fn five_point_container(input: &ReportInput) -> String {
             "freedomShowFence",
             JVal::Bool(input.freedom_electronic_fence),
         )
-        .put("geoFencesJson", JVal::Str(input.geo_fences_json.clone()))
+        .put("geoFencesJson", JVal::Str(geo_fences_json))
         .put("runAreaId", JVal::Int(input.run_area_id))
         .put("useZip", JVal::Bool(false));
     container.to_json()
@@ -433,6 +500,42 @@ pub fn sign_field_map(fields: &[(String, String)]) -> HashMap<&str, &str> {
         .iter()
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect()
+}
+
+#[cfg(test)]
+mod fence_tests {
+    use super::*;
+
+    /// A ring that arrived with the server's bare pair quotes those numbers; a GCJ-only ring
+    /// gets its `lat/lng` backfilled from the transform; no rings is the empty blob.
+    #[test]
+    fn the_fence_blob_quotes_the_bare_pair_and_backfills_the_gap() {
+        let bare = GeoPoint { latitude: 22.4, longitude: 113.4 }.to_bd09();
+        let fences = vec![
+            FenceDoc {
+                id: 7,
+                name: "A".to_string(),
+                points: vec![GeoPoint { latitude: 22.4, longitude: 113.4 }],
+                bare_points: vec![bare],
+            },
+            FenceDoc {
+                id: 8,
+                name: "B".to_string(),
+                points: vec![GeoPoint { latitude: 22.41, longitude: 113.41 }],
+                bare_points: Vec::new(),
+            },
+        ];
+        let blob = fences_blob(&fences);
+        let rows: serde_json::Value = serde_json::from_str(&blob).unwrap();
+        assert_eq!(rows[0]["distance"], 0.0);
+        assert_eq!(rows[0]["id"], 7);
+        assert_eq!(rows[0]["name"], "A");
+        assert_eq!(rows[0]["points"][0]["glat"], 22.4);
+        assert_eq!(rows[0]["points"][0]["glng"], 113.4);
+        assert_eq!(rows[0]["points"][0]["lat"], bare.latitude, "the server's own numbers win");
+        assert_eq!(rows[1]["points"][0]["lat"], GeoPoint { latitude: 22.41, longitude: 113.41 }.to_bd09().latitude);
+        assert_eq!(fences_blob(&[]), "");
+    }
 }
 
 #[cfg(test)]

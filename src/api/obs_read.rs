@@ -19,6 +19,81 @@ pub const BUCKET: &str = "iydsj-hbase-hot";
 /// `application/json`, unlike the write path's `text/plain`.
 pub const READ_CONTENT_TYPE: &str = "application/json";
 
+/// Content type the write path's ticket names (`ObsClient$putObst$2` puts the body as
+/// `text/plain`).
+pub const PUT_CONTENT_TYPE: &str = "text/plain";
+
+/// The write path's presigned-PUT ticket body (`HttpRunUploadGateway.fetchPutTicket`): the four
+/// keys the official client sends, in its order.
+pub fn put_ticket_body(object_key: &str) -> String {
+    crate::api::call::ordered_object(&[
+        ("bucketName", json!(BUCKET)),
+        ("objectKey", json!(object_key)),
+        ("method", json!("Put")),
+        ("contentType", json!(PUT_CONTENT_TYPE)),
+    ])
+}
+
+/// The ticket the server's `obs/temporary/url` `data` describes, in its two shapes: the Dart
+/// object `{signedUrl, actualSignedRequestHeaders}` (the OBS upload needs the headers, or the
+/// signature is missing from the request) and the bare-URL string, accepted only when it has no
+/// query — anything else would be a PUT OBS rejects. Ported from `ObsTicketCodec.parse`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ObsTicket {
+    pub signed_url: String,
+    pub headers: Vec<(String, String)>,
+}
+
+pub fn parse_ticket(data: &str) -> (Option<ObsTicket>, String) {
+    let trimmed = data.trim();
+    if trimmed.is_empty() {
+        return (None, "obs ticket 为空".to_string());
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(obj) = value.as_object() {
+            let url = obj
+                .get("signedUrl")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| obj.get("url").and_then(serde_json::Value::as_str))
+                .unwrap_or("");
+            let headers: Vec<(String, String)> = obj
+                .get("actualSignedRequestHeaders")
+                .and_then(serde_json::Value::as_object)
+                .map(|headers| {
+                    headers
+                        .iter()
+                        .map(|(name, value)| (name.clone(), value.as_str().unwrap_or_default().to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            return if url.is_empty() {
+                (None, "obs ticket 缺少 signedUrl".to_string())
+            } else if headers.is_empty() {
+                (None, "obs ticket 缺少 actualSignedRequestHeaders".to_string())
+            } else {
+                (Some(ObsTicket { signed_url: url.to_string(), headers }), "obj".to_string())
+            };
+        }
+    }
+    // Not an object: the bare-URL shape. A query in it carries a signature this client would
+    // not know how to keep, so anything with one is refused.
+    let url = serde_json::from_str::<serde_json::Value>(trimmed)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| trimmed.to_string());
+    if url.starts_with("http") && !url.contains('?') {
+        (Some(ObsTicket { signed_url: url.clone(), headers: Vec::new() }), "string".to_string())
+    } else {
+        (
+            None,
+            format!(
+                "obs ticket 是字符串但不像可直接 PUT 的地址：{}",
+                url.chars().take(60).collect::<String>()
+            ),
+        )
+    }
+}
+
 /// The eleven columns a packet object carries. Three recordings reproduce the write order to the
 /// key; a column the client never filled is absent from the object rather than present and empty.
 pub const PACKET_COLUMNS: [&str; 11] = [

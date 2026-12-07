@@ -33,6 +33,74 @@ pub struct Window {
     pub flag: Option<i64>,
 }
 
+/// One `step_freq_json` row as the client stores it (`StepsPerTenSec`): Gson's field spellings,
+/// extra columns (`avgDiff`/`maxDiff`/`minDiff`/`state`) ignored.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepsRow {
+    pub begin_time: i64,
+    pub end_time: i64,
+    pub flag: i64,
+    /// 0 = the row was never numbered, the stored rows' constant; the packet then writes the row
+    /// number, the same default the old Kotlin chain kept.
+    pub id: i32,
+    #[serde(default)]
+    pub queue_num: i32,
+    pub steps_num: i32,
+}
+
+/// One `speed_json` row as the client stores it (`SpeedPerTenSec`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeedRow {
+    pub begin_time: i64,
+    pub distance: f64,
+    pub end_time: i64,
+    pub flag: i64,
+    pub id: i32,
+    #[serde(default)]
+    pub queue_num: i32,
+}
+
+/// The client's two column arrays → one `Window` per 10-second row: the projection
+/// `CoreRunPacket.windowsOf` used to make in Kotlin, moved here so the two shapes cannot drift.
+///
+/// The projection only holds when the two series are the same windows — both are hard
+/// conditions, either one refuses the whole packet rather than sending an "almost" table:
+///
+/// - the columns must be the same length: a window writes both rows at once;
+/// - a window's `beginTime`/`endTime`/`flag`/`id` must agree across the columns: one window
+///   writes one set of those values.
+pub fn windows_of_pairs(steps: &[StepsRow], speeds: &[SpeedRow]) -> Result<Vec<Window>, String> {
+    if steps.len() != speeds.len() {
+        return Err(format!(
+            "step_freq_json has {} rows but speed_json has {}",
+            steps.len(),
+            speeds.len()
+        ));
+    }
+    let mut windows = Vec::with_capacity(steps.len());
+    for (index, (step, speed)) in steps.iter().zip(speeds.iter()).enumerate() {
+        if step.begin_time != speed.begin_time || step.end_time != speed.end_time {
+            return Err(format!("window {index}: beginTime/endTime differ between the columns"));
+        }
+        if step.flag != speed.flag || step.id != speed.id {
+            return Err(format!("window {index}: flag/id differ between the columns"));
+        }
+        windows.push(Window {
+            distance: speed.distance,
+            steps_num: step.steps_num,
+            begin_time: step.begin_time,
+            end_time: step.end_time,
+            // `id = 0` is "not numbered yet": stored rows carry 0 constantly, and the default
+            // branch (the row number) is then the normal path.
+            id: (step.id > 0).then_some(step.id),
+            flag: Some(step.flag),
+        });
+    }
+    Ok(windows)
+}
+
 /// Both series of one snapshot, always the same length and the same window order.
 pub struct TenSecondRows {
     pub steps: Vec<JObj>,
@@ -320,5 +388,50 @@ mod tests {
         assert_eq!(rows.speeds[1].int("id"), 1576);
         assert_eq!(rows.steps[1].int("flag"), 7);
         assert_eq!(rows.speeds[0].int("flag"), 7);
+    }
+
+    fn step_row(begin: i64, end: i64, flag: i64, id: i32, steps_num: i32) -> StepsRow {
+        StepsRow { begin_time: begin, end_time: end, flag, id, queue_num: 0, steps_num }
+    }
+
+    fn speed_row(begin: i64, end: i64, flag: i64, id: i32, distance: f64) -> SpeedRow {
+        SpeedRow { begin_time: begin, distance, end_time: end, flag, id, queue_num: 0 }
+    }
+
+    /// The stored column pairs merge into the same windows the Kotlin projection produced, and a
+    /// never-numbered row (`id = 0`, the stored constant) falls back to the row number.
+    #[test]
+    fn the_two_stored_columns_merge_into_windows() {
+        let steps = vec![
+            step_row(0, 10_000, 7, 0, 18),
+            step_row(10_000, 20_000, 7, 1576, 19),
+        ];
+        let speeds = vec![
+            speed_row(0, 10_000, 7, 0, 30.0),
+            speed_row(10_000, 20_000, 7, 1576, 31.0),
+        ];
+        let windows = windows_of_pairs(&steps, &speeds).expect("the columns agree");
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].distance, 30.0);
+        assert_eq!(windows[0].steps_num, 18);
+        assert_eq!(windows[0].id, None, "the stored 0 falls back to the row number");
+        assert_eq!(windows[0].flag, Some(7));
+        assert_eq!(windows[1].id, Some(1576));
+    }
+
+    /// The two hard conditions: unequal lengths and per-window column disagreement both refuse
+    /// the whole projection — the packet is never built from an "almost" table.
+    #[test]
+    fn a_self_contradicting_column_pair_is_refused() {
+        let steps = vec![step_row(0, 10_000, 7, 0, 18)];
+        assert!(windows_of_pairs(&steps, &[]).is_err());
+        let speeds = vec![speed_row(0, 10_000, 7, 0, 30.0)];
+        assert!(windows_of_pairs(&steps, &speeds).is_ok());
+        let disagreeing = vec![speed_row(1_000, 10_000, 7, 0, 30.0)];
+        assert!(windows_of_pairs(&steps, &disagreeing).is_err());
+        let wrong_flag = vec![speed_row(0, 10_000, 8, 0, 30.0)];
+        assert!(windows_of_pairs(&steps, &wrong_flag).is_err());
+        let wrong_id = vec![speed_row(0, 10_000, 7, 5, 30.0)];
+        assert!(windows_of_pairs(&steps, &wrong_id).is_err());
     }
 }
