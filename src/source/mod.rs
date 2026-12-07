@@ -1,4 +1,6 @@
-//! Third-party HTTP: Amap and Nominatim reverse geocoding, jsDelivr document fetches.
+//! Third-party HTTP: the one remaining source is the generic document fetch — a URL the caller
+//! holds, taken as text (the school mod download with its parse lives in `session/school.rs`, on
+//! top of this layer's `fetch_text`).
 //!
 //! **This layer is not the gateway.** Nothing here goes through the 29-row endpoint table, the 23
 //! common headers, `tokenSign` / `headerSign`, or the `{d,h,k,p,t}` envelope. Those describe the
@@ -11,56 +13,12 @@
 //! the test asserts the shape, which is cheaper and more precise than standing up a local server
 //! and hoping the proxy settings match.
 //!
-//! ## The budgets are separate budgets
-//!
-//! They were never one number, and the reason is not fastidiousness:
-//!
-//! | caller | budget | why |
-//! | --- | --- | --- |
-//! | jsDelivr mod fetch | 45 s | a ~45 KB document on a CDN — generous only because a mobile link is not a CDN |
-//! | reverse geocode | 4 s | it runs inside the upload path and must never hold the upload up |
-//!
-//! Folding them into one number would let a reverse geocode stall an upload for three-quarters of
-//! a minute. The numbers live in [`Budgets`], one place, so a reader can see them at once — which
-//! is the opposite of merging them.
-//!
 //! ## No clock is read
 //!
-//! Where a caller needs "now" (the geocoder's per-second politeness gate), it passes it. Same rule
+//! Every caller passes its own budget (the school mod's callers name `timeoutMillis`). Same rule
 //! as `data/` and `collect/`: a layer with a platform clock in it cannot be tested.
 
-pub mod geocode;
-
-use std::time::Duration;
-
 use crate::http::{HttpClient, HttpError, HttpRequest, HttpResponse};
-
-/// The request budgets, in one place and still separate values.
-#[derive(Debug, Clone, Copy)]
-pub struct Budgets {
-    /// jsDelivr: a school mod document.
-    pub cdn: Duration,
-    /// Reverse geocoding: one short call on the upload path.
-    pub geocoder: Duration,
-}
-
-impl Default for Budgets {
-    fn default() -> Self {
-        Self {
-            cdn: Duration::from_secs(45),
-            geocoder: Duration::from_secs(4),
-        }
-    }
-}
-
-impl Budgets {
-    /// The app's budgets. Not `const` because `Duration::from_secs` is not, and a `Default` impl
-    /// that disagrees with the documented numbers is worse than one call at startup.
-    pub fn app() -> Self {
-        Self::default()
-    }
-}
-
 /// Why a third-party read produced nothing. Every variant is a sentence a screen can show, and
 /// none of them is a status line: the callers here have no protocol error code to report.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,20 +74,16 @@ pub fn fetch_text(
     Ok(text.to_owned())
 }
 
-/// The `User-Agent` for the school-mod CDN and the reverse geocoder. Both providers ask bots to
-/// identify themselves, and an anonymous UA is throttled or refused outright. The string names the
-/// project, not an account: no email, no username.
+/// The `User-Agent` for the school-mod CDN. The provider asks bots to identify themselves, and an
+/// anonymous UA is throttled or refused outright. The string names the project, not an account:
+/// no email, no username.
 pub const CDN_USER_AGENT: &str =
     "yaw-world-android/0.5 (school-mod; +https://github.com/demoliisher)";
 
-/// Nominatim's terms require an identifiable UA and at most one request per second per source.
-pub const NOMINATIM_USER_AGENT: &str = "yaw-world-android/0.5.0 (reverse geocode)";
-
 #[cfg(test)]
 mod tests {
-    use super::{fetch_text, Budgets, SourceError};
+    use super::{fetch_text, SourceError};
     use crate::http::{HttpClient, HttpError, HttpRequest, HttpResponse};
-    use std::time::Duration;
 
     /// A client that answers with whatever the test set, and records what it was asked.
     struct MockClient {
@@ -197,13 +151,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_budgets_are_forty_five_and_four_seconds() {
-        // Pinned as separate values on purpose: merging them would let a reverse geocode hold an
-        // upload for three-quarters of a minute (4 s vs the CDN's 45 s).
-        let budgets = Budgets::app();
-        assert_eq!(budgets.cdn, Duration::from_secs(45));
-        assert_eq!(budgets.geocoder, Duration::from_secs(4));
-        assert_ne!(budgets.cdn, budgets.geocoder);
-    }
 }

@@ -1,12 +1,13 @@
 //! The data layer: the pure half of the client's `data/` package, with the keyed file cache it
 //! runs on.
 //!
-//! Five things the Kotlin client decides in `data/` become functions here: the school-name digest
+//! Four things the Kotlin client decides in `data/` become functions here: the school-name digest
 //! the manifest is keyed by (`school_key`), the GeoJSON → road network parse (`school_roads`), the
-//! reverse-geocoding *responses* the upload's `address` comes from (`address`), the packet's
-//! kilocalories (`calorie`), and the answered-body container shape (`entity`). The cache underneath
-//! them (`cache`) is the one from
-//! `data/location/KeyedFileCache.kt`, byte for byte on disk.
+//! packet's kilocalories (`calorie`), and the answered-body container shape (`entity`). The cache
+//! underneath them (`cache`) is the one from `data/location/KeyedFileCache.kt`, byte for byte on
+//! disk. The reverse-geocode response parser that used to be the fifth (`address`) was retired
+//! with the runtime geocode chain (2026-12-14): the upload's `address` is the school mod's
+//! `meta.address.city`.
 //!
 //! **The caller owns every path.** No function here creates a directory, chooses a root, or
 //! remembers one: `FileCache::new` takes the root it is handed and the only directory it makes is
@@ -27,7 +28,6 @@
 //!
 //! The Kotlin classes these were ported from, and what stayed behind, are listed per module.
 
-pub mod address;
 pub mod cache;
 pub mod calorie;
 pub mod entity;

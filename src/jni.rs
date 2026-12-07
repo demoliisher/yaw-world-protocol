@@ -8,8 +8,8 @@
 //! | --- | --- | --- |
 //! | `NativeProtocol` | apiCall, login, pathSign, buildRunPacket, obsPut, obsRunRead, obsReadTicketBody | official protocol (the bottom) |
 //! | `NativeRun` | begin, restore, fix, tick, screenState, pause, resume, finish | the run judging engine |
-//! | `NativeData` | schoolKey, schoolRoads, address, calorie, weight, cache* | pure data semantics |
-//! | `NativeSource` | amap, nominatim, geojson | third-party HTTP |
+//! | `NativeData` | schoolKey, schoolRoads, calorie, weight, cache* | pure data semantics |
+//! | `NativeSource` | geojson | third-party HTTP |
 //! | `NativeSession` | sessionDocument, checkpoints, schoolMod* | session- and run-shaped documents |
 //! | `NativeCore` | version, setHttpProxy | build stamp and process-wide transport config |
 //!
@@ -276,6 +276,9 @@ mod bridge {
     // -----------------------------------------------------------------------------------------
 
     /// The normalized school-name digest used as a cache key.
+    ///
+    /// Not here any more: `address` (the reverse-geocode response parser) retired with the runtime
+    /// geocode chain — the upload's address is the school mod's `meta.address.city` (2026-12-14).
     /// `requestJson` is `{"name":".."}`; answers `{"normalized","digest"}`. Same
     /// implementation as `ffi::school_key_json`.
     /// Java signature: String schoolKey(String requestJson)
@@ -301,20 +304,6 @@ mod bridge {
     ) -> jstring {
         let input = input_str(&mut env, &request);
         jstr(&mut env, &crate::ffi::school_roads_json(&input))
-    }
-
-    /// A reverse-geocoding response → the segments the packet's `address` is built from.
-    /// `requestJson` is `{"source":"amap"|"nominatim","response":{..}}`; answers
-    /// `{"province","city","district"}`.
-    /// Java signature: String address(String requestJson)
-    #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeData_address(
-        mut env: JNIEnv,
-        _class: JClass,
-        request: JString,
-    ) -> jstring {
-        let input = input_str(&mut env, &request);
-        jstr(&mut env, &crate::ffi::address_json(&input))
     }
 
     /// The packet's kilocalories from the whole-run average pace.
@@ -396,33 +385,10 @@ mod bridge {
     }
 
     // -----------------------------------------------------------------------------------------
-    // NativeSource — third-party HTTP. One request per call: fallback order, shared budgets and
-    // rate limits are orchestration and stay in the caller.
+    // NativeSource — third-party HTTP. One request per call. The reverse geocoders retired with
+    // the runtime geocode chain (2026-12-14); the upload's address is the school mod's
+    // `meta.address.city`.
     // -----------------------------------------------------------------------------------------
-
-    /// One Amap reverse-geocode request.
-    /// Java signature: String amap(String requestJson)
-    #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeSource_amap(
-        mut env: JNIEnv,
-        _class: JClass,
-        request: JString,
-    ) -> jstring {
-        let input = input_str(&mut env, &request);
-        jstr(&mut env, &crate::ffi::source_amap_json(&input))
-    }
-
-    /// One Nominatim reverse-geocode request.
-    /// Java signature: String nominatim(String requestJson)
-    #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeSource_nominatim(
-        mut env: JNIEnv,
-        _class: JClass,
-        request: JString,
-    ) -> jstring {
-        let input = input_str(&mut env, &request);
-        jstr(&mut env, &crate::ffi::source_nominatim_json(&input))
-    }
 
     /// One document (a school mod, a debug overlay), as text.
     /// Java signature: String geojson(String requestJson)

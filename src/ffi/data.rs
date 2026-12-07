@@ -55,39 +55,6 @@ pub fn school_roads_json(input: &str) -> String {
     }
 }
 
-/// `NativeCore.address`: one geocoder answer → `{province,city,district}`.
-pub fn address_json(input: &str) -> String {
-    use crate::data::address;
-
-    let request = match parse_str(input) {
-        Ok(value) => value,
-        Err(message) => return err(&message),
-    };
-    let source = match request["source"].as_str() {
-        Some(label) => label,
-        None => return err("missing source"),
-    };
-    let response = request.get("response").filter(|value| !value.is_null());
-    match source {
-        "amap" => match address::amap_parts(response) {
-            Some(parts) => json!({
-                "province": parts.province,
-                "city": parts.city,
-                "district": parts.district,
-            })
-            .to_string(),
-            None => json!({ "province": "", "city": "", "district": "" }).to_string(),
-        },
-        "nominatim" => json!({
-            "province": "",
-            "city": address::nominatim_city(response),
-            "district": "",
-        })
-        .to_string(),
-        other => err(&format!("unknown source: {other}")),
-    }
-}
-
 /// `NativeCore.calorie`: the MET table's answer for one run.
 pub fn calorie_json(input: &str) -> String {
     let request = match parse_str(input) {

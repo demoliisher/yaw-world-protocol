@@ -9,8 +9,8 @@
 //! | --- | --- | --- | --- |
 //! | `NativeProtocol` | `apiCall`, `login`, `pathSign`, `buildRunPacket`, `obsPut`, `obsRunRead`, `obsReadTicketBody` | [`protocol`] | official protocol: endpoints, envelopes, signatures, the upload packet |
 //! | `NativeRun` | `begin`, `restore`, `fix`, `tick`, `screenState`, `pause`, `resume`, `finish` | [`run`] | the run judging engine's one live run |
-//! | `NativeData` | `schoolKey`, `schoolRoads`, `address`, `calorie`, `weight`, `cache*` | [`data`] | pure data semantics over caller-owned paths |
-//! | `NativeSource` | `amap`, `nominatim`, `geojson` | [`source`] | third-party HTTP |
+//! | `NativeData` | `schoolKey`, `schoolRoads`, `calorie`, `weight`, `cache*` | [`data`] | pure data semantics over caller-owned paths |
+//! | `NativeSource` | `geojson` | [`source`] | third-party HTTP |
 //! | `NativeSession` | `sessionDocument`, `checkpoints`, `schoolMod*` | [`session`] | session- and run-shaped documents |
 //! | `NativeCore` | `version`, `setHttpProxy` | — | build stamp and process-wide transport config |
 //!
@@ -47,8 +47,8 @@ pub(crate) fn parse_str(input: &str) -> Result<serde_json::Value, String> {
     serde_json::from_str(input).map_err(|cause| format!("invalid input: {cause}"))
 }
 
-/// One required number member. Shared by the `data` layer (weights, distances) and the `source`
-/// layer (a geocoder's `lat`/`lng`): both answer the same sentence for a missing key.
+/// One required number member. Shared by the `data` layer (weights, distances): every missing key
+/// answers the same sentence.
 pub(crate) fn number_of(request: &serde_json::Value, key: &str) -> Result<f64, String> {
     match request[key].as_f64() {
         Some(value) => Ok(value),
