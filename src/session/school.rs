@@ -225,6 +225,20 @@ pub struct ValidDateSpan {
     pub end: String,
 }
 
+/// `meta.address`: the campus's administrative segments, verbatim from the reverse geocoder.
+///
+/// The three segments name divisions at province / prefecture-city / **county** level. A level
+/// with no administrative unit is the empty string — a 直筒子市 (中山、东莞) records
+/// `district: ""`, never a town or street name. The upload's `address` field reads `city`:
+/// a campus run's answer is the campus's own segments, so the value rides the mod instead of a
+/// per-run reverse geocode.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModAddress {
+    pub province: String,
+    pub city: String,
+    pub district: String,
+}
+
 /// The parsed mod: the attributes a session reads off its campus.
 ///
 /// Built by [`parse_mod`] from the document text, so a client can re-parse a cached copy at any
@@ -248,6 +262,10 @@ pub struct SchoolModDoc {
     pub roads: serde_json::Value,
     /// `meta.updatedAt` when the mod carries one.
     pub updated_at: Option<String>,
+    /// `meta.address` when the mod carries one — the campus's administrative segments. Older
+    /// mods predate the field and answer [`None`], which the upload writes as the official
+    /// empty-geocode failure state.
+    pub address: Option<ModAddress>,
 }
 
 /// Why a document is not a usable mod: the missing section's own name.
@@ -327,6 +345,13 @@ pub fn parse_mod(text: &str) -> Result<SchoolModDoc, String> {
         .and_then(serde_json::Value::as_str)
         .map(str::to_string);
 
+    let address = obj
+        .get("meta")
+        .and_then(|m| m.get("address"))
+        .map(|value| serde_json::from_value::<ModAddress>(value.clone()))
+        .transpose()
+        .map_err(|e| format!("meta.address: {e}"))?;
+
     Ok(SchoolModDoc {
         school: school.to_string(),
         policy: [parsed[0].clone(), parsed[1].clone()],
@@ -334,6 +359,7 @@ pub fn parse_mod(text: &str) -> Result<SchoolModDoc, String> {
         fence_points,
         roads,
         updated_at,
+        address,
     })
 }
 
@@ -469,6 +495,40 @@ mod tests {
         // Ref switching: only the file was fetched, the manifest was never consulted.
         assert_eq!(client.seen.borrow().len(), 1);
         assert!(client.seen.borrow()[0].contains("@7340b10/collected/"));
+    }
+
+    #[test]
+    fn meta_address_rides_the_doc_when_the_mod_carries_it() {
+        let text = serde_json::json!({
+            "meta": {"school": "Test University Main Campus",
+                     "address": {"province": "广东省", "city": "中山市", "district": ""}},
+            "policy": [
+                {"dayGoal": 5000.0, "validTime": [{"start": "06:00:00", "end": "21:00:00"}]},
+                {"dayGoal": 8000.0}
+            ],
+            "fence": {"points": [[22.4, 113.4], [22.5, 113.4], [22.5, 113.5]]},
+            "roads": {"type": "FeatureCollection", "features": []}
+        })
+        .to_string();
+        let address = parse_mod(&text).expect("parse").address.expect("address");
+        assert_eq!(address.province, "广东省");
+        assert_eq!(address.city, "中山市");
+        assert_eq!(address.district, "", "a 直筒子市 has no county level: empty, never a street");
+    }
+
+    #[test]
+    fn a_mod_without_meta_address_answers_none() {
+        // The old mods predate the field; the upload writes the official empty-geocode state.
+        let doc = parse_mod(&mod_text()).expect("parse");
+        assert_eq!(doc.address, None);
+    }
+
+    #[test]
+    fn a_broken_meta_address_names_the_field() {
+        let mut root: serde_json::Value = serde_json::from_str(&mod_text()).unwrap();
+        root["meta"]["address"] = serde_json::json!({"province": 3});
+        let error = parse_mod(&root.to_string()).unwrap_err();
+        assert!(error.contains("meta.address"), "{error}");
     }
 
     #[test]
