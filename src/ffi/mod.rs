@@ -1,16 +1,18 @@
 //! JSON helper layer under the JNI bridge — one Rust function per Kotlin
 //! entry point, each taking and returning UTF-8 JSON strings.
 //!
-//! The submodules mirror the layers inside the crate, so the file a Kotlin call lands in is the
+//! The submodules mirror the layers inside the crate, and each layer is one Kotlin object (the
+//! object name is part of the JNI symbol, see `jni.rs`), so the file a Kotlin call lands in is the
 //! layer that answers it:
 //!
-//! | Kotlin (`NativeCore.*`) | Rust | layer |
-//! | --- | --- | --- |
-//! | `apiCall`, `login`, `pathSign`, `buildRunPacket`, `obsPut`, `obsRunRead`, `obsReadTicketBody` | [`protocol`] | official protocol: endpoints, envelopes, signatures, the upload packet |
-//! | `collector*` (eight verbs) | [`run`] | the run judging engine's one live run |
-//! | `schoolKey`, `schoolRoads`, `address`, `calorie`, `weight`, `cache*` | [`data`] | pure data semantics over caller-owned paths |
-//! | `sourceAmap`, `sourceNominatim`, `sourceGeojson` | [`source`] | third-party HTTP |
-//! | `sessionDocument`, `checkpoints`, `schoolMod*` | [`session`] | session- and run-shaped documents |
+//! | Kotlin object | Kotlin (`object.member`) | Rust | layer |
+//! | --- | --- | --- | --- |
+//! | `NativeProtocol` | `apiCall`, `login`, `pathSign`, `buildRunPacket`, `obsPut`, `obsRunRead`, `obsReadTicketBody` | [`protocol`] | official protocol: endpoints, envelopes, signatures, the upload packet |
+//! | `NativeRun` | `begin`, `restore`, `fix`, `tick`, `screenState`, `pause`, `resume`, `finish` | [`run`] | the run judging engine's one live run |
+//! | `NativeData` | `schoolKey`, `schoolRoads`, `address`, `calorie`, `weight`, `cache*` | [`data`] | pure data semantics over caller-owned paths |
+//! | `NativeSource` | `amap`, `nominatim`, `geojson` | [`source`] | third-party HTTP |
+//! | `NativeSession` | `sessionDocument`, `checkpoints`, `schoolMod*` | [`session`] | session- and run-shaped documents |
+//! | `NativeCore` | `version`, `setHttpProxy` | — | build stamp and process-wide transport config |
 //!
 //! `protocol` is the bottom: everything else is assembled from it or stands beside it as a pure
 //! function over documents the caller already holds. A Rust name is the camelCase Kotlin name
@@ -19,7 +21,8 @@
 //! the layer refused.
 //!
 //! All of them are re-exported here, so `jni.rs` reaches the entire surface as `crate::ffi::*` and
-//! the Kotlin↔Rust table lives in this one file.
+//! the Kotlin↔Rust table lives in this one file. The two `NativeCore` members have no `*_json`
+//! behind them: `version` reads [`CORE_VERSION`], `setHttpProxy` calls `http::set_proxy_url`.
 
 mod data;
 mod protocol;

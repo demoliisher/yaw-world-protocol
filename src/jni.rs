@@ -1,8 +1,20 @@
 //! JNI bridge for Android — the `.so`'s only real export surface.
 //!
-//! One `pub extern "C"` per `NativeCore` member, each forwarding a JSON string to the matching
-//! `crate::ffi` function; the naming rule and the Kotlin↔Rust table are documented in `ffi/mod.rs`.
-//! Java signatures are `String name(String requestJson)` unless a comment says otherwise.
+//! One `pub extern "C"` per Kotlin `external fun`, each forwarding a JSON string to the matching
+//! `crate::ffi` function. The surface is split over six Kotlin objects, and the JNI symbol encodes
+//! the object's name, so the group an entry lands in is visible at every call site:
+//!
+//! | Kotlin object | Entries | Layer |
+//! | --- | --- | --- |
+//! | `NativeProtocol` | apiCall, login, pathSign, buildRunPacket, obsPut, obsRunRead, obsReadTicketBody | official protocol (the bottom) |
+//! | `NativeRun` | begin, restore, fix, tick, screenState, pause, resume, finish | the run judging engine |
+//! | `NativeData` | schoolKey, schoolRoads, address, calorie, weight, cache* | pure data semantics |
+//! | `NativeSource` | amap, nominatim, geojson | third-party HTTP |
+//! | `NativeSession` | sessionDocument, checkpoints, schoolMod* | session- and run-shaped documents |
+//! | `NativeCore` | version, setHttpProxy | build stamp and process-wide transport config |
+//!
+//! The Rust↔Kotlin table this table mirrors lives in `ffi/mod.rs`. Java signatures are
+//! `String name(String requestJson)` unless a comment says otherwise.
 
 #[cfg(feature = "jni-bridge")]
 mod bridge {
@@ -18,6 +30,11 @@ mod bridge {
         env.get_string(s).unwrap().into()
     }
 
+    // -----------------------------------------------------------------------------------------
+    // NativeProtocol — the official-protocol door. A caller of these knows the protocol: which
+    // endpoint, which body, which session, which OBS object. Everything the other objects expose
+    // is built on these.
+    // -----------------------------------------------------------------------------------------
 
     // Not here on purpose: `simRun` (run track generation) moved to the yaw-world-running-simulator
     // crate (2026-12-04, its degenerate mode covers the fence-only plans this entry used to serve).
@@ -38,7 +55,7 @@ mod bridge {
     /// process aborting on a panic inside the JNI frame.
     /// Java signature: String buildRunPacket(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_buildRunPacket(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeProtocol_buildRunPacket(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -56,7 +73,7 @@ mod bridge {
     /// `status` 0 for a transport failure and `{"error":..}` for input the core cannot use.
     /// Java signature: String apiCall(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_apiCall(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeProtocol_apiCall(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -72,7 +89,7 @@ mod bridge {
     /// header and both envelopes are built in core, so the app never composes a login request.
     /// Java signature: String login(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_login(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeProtocol_login(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -86,7 +103,7 @@ mod bridge {
     /// `{"url","headers","body"}` in, `{"status","body","location","failure"}` out.
     /// Java signature: String obsPut(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_obsPut(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeProtocol_obsPut(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -101,7 +118,7 @@ mod bridge {
     /// network. A missing or refused ticket comes back as `{"error":…}`.
     /// Java signature: String obsRunRead(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_obsRunRead(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeProtocol_obsRunRead(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -116,7 +133,7 @@ mod bridge {
     /// the body string out.
     /// Java signature: String obsReadTicketBody(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_obsReadTicketBody(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeProtocol_obsReadTicketBody(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -125,13 +142,12 @@ mod bridge {
         jstr(&mut env, &crate::ffi::obs_read_ticket_body_json(&input))
     }
 
-
     /// The run domain's per-request body signature.
     /// `ffi::path_sign_json` —
     /// `{"path","origin"?,"salt"?}` in, `{"sign"}` out.
     /// Java signature: String pathSign(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_pathSign(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeProtocol_pathSign(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -140,13 +156,19 @@ mod bridge {
         jstr(&mut env, &crate::ffi::path_sign_json(&input))
     }
 
+    // -----------------------------------------------------------------------------------------
+    // NativeRun — the run judging engine. The client pushes events (a fix, a tick, a screen
+    // broadcast); the engine holds the one live run and answers. The verbs drop the old
+    // `collector` prefix because the object name already says what they act on.
+    // -----------------------------------------------------------------------------------------
+
     /// Start a run in the collector engine.
     /// `requestJson` is `{"nowElapsedMillis","nowWallMillis","timeIntervalSeconds"?,"fence"?}`,
     /// where `fence` is the run area ring in GCJ-02 (`[[lat,lng],...]`, first vertex not repeated).
     /// Returns the run snapshot, or `{"error":..}` when the document does not parse.
-    /// Java signature: String collectorBegin(String requestJson)
+    /// Java signature: String begin(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_collectorBegin(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeRun_begin(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -158,9 +180,9 @@ mod bridge {
     /// Rebuild the live run from a persisted session (process death). Same document as the stored
     /// `RunSessionState` plus `samples`, `stepRows`, `speedRows` and `nowElapsedMillis` /
     /// `nowWallMillis`; returns the restored snapshot.
-    /// Java signature: String collectorRestore(String requestJson)
+    /// Java signature: String restore(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_collectorRestore(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeRun_restore(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -173,9 +195,9 @@ mod bridge {
     /// "accuracyMeters"?,"altitudeMeters"?,"satellites","provider","speedMetersPerSecond",
     /// "isMock"}` with the coordinates already in GCJ-02; the answer carries the row this fix
     /// produced (`row`, absent for a mock fix) and whether the hop counted.
-    /// Java signature: String collectorFix(String requestJson)
+    /// Java signature: String fix(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_collectorFix(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeRun_fix(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -187,9 +209,9 @@ mod bridge {
     /// One tick of the run clock: `{"nowElapsedMillis","nowWallMillis","stepsSoFar",
     /// "timeIntervalSeconds"?}`. The answer says whether a 10-second window closed and, if it did,
     /// the two rows that share it.
-    /// Java signature: String collectorTick(String requestJson)
+    /// Java signature: String tick(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_collectorTick(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeRun_tick(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -200,9 +222,9 @@ mod bridge {
 
     /// A screen on/off broadcast: `{"screenOff":bool,"nowWallMillis":..}`. The row column it
     /// drives only ever steps forward (`1` → `2` → `3`).
-    /// Java signature: String collectorScreenState(String requestJson)
+    /// Java signature: String screenState(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_collectorScreenState(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeRun_screenState(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -212,9 +234,9 @@ mod bridge {
     }
 
     /// Freeze the run clock: `{"nowElapsedMillis":..}` in, the snapshot out.
-    /// Java signature: String collectorPause(String requestJson)
+    /// Java signature: String pause(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_collectorPause(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeRun_pause(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -224,9 +246,9 @@ mod bridge {
     }
 
     /// Continue a paused run; the paused span is not counted.
-    /// Java signature: String collectorResume(String requestJson)
+    /// Java signature: String resume(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_collectorResume(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeRun_resume(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -237,9 +259,9 @@ mod bridge {
 
     /// End the run; the answer is the final snapshot (`distanceMeters` and the run clock are what
     /// the saved record quotes).
-    /// Java signature: String collectorFinish(String requestJson)
+    /// Java signature: String finish(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_collectorFinish(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeRun_finish(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -248,12 +270,17 @@ mod bridge {
         jstr(&mut env, &crate::ffi::finish_json(&input))
     }
 
+    // -----------------------------------------------------------------------------------------
+    // NativeData — pure data semantics over caller-owned paths. No network, no clock, no
+    // directory of its own.
+    // -----------------------------------------------------------------------------------------
+
     /// The normalized school-name digest used as a cache key.
     /// `requestJson` is `{"name":".."}`; answers `{"normalized","digest"}`. Same
     /// implementation as `ffi::school_key_json`.
     /// Java signature: String schoolKey(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_schoolKey(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeData_schoolKey(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -267,7 +294,7 @@ mod bridge {
     /// `{"ok":false}` when nothing drawable survives.
     /// Java signature: String schoolRoads(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_schoolRoads(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeData_schoolRoads(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -281,7 +308,7 @@ mod bridge {
     /// `{"province","city","district"}`.
     /// Java signature: String address(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_address(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeData_address(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -290,13 +317,12 @@ mod bridge {
         jstr(&mut env, &crate::ffi::address_json(&input))
     }
 
-
     /// The packet's kilocalories from the whole-run average pace.
     /// `requestJson` is `{"profileWeightKg","male","distanceMeters","durationSeconds"}`;
     /// answers `{"kcal":N}`.
     /// Java signature: String calorie(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_calorie(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeData_calorie(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -305,12 +331,11 @@ mod bridge {
         jstr(&mut env, &crate::ffi::calorie_json(&input))
     }
 
-
     /// The body weight the arithmetic uses, with the official 67 kg / 54 kg fallback.
     /// `requestJson` is `{"profileWeightKg","male"}`; answers `{"weightKg":N}`.
     /// Java signature: String weight(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_weight(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeData_weight(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -319,13 +344,12 @@ mod bridge {
         jstr(&mut env, &crate::ffi::weight_json(&input))
     }
 
-
     /// Read one cache entry from the directory the caller names.
     /// `requestJson` is `{"root","policy","maxBytes","maxEntries","key","ttlSecs"?,"nowSecs"?}`;
     /// answers `{"state","text","dataBase64"}`.
     /// Java signature: String cacheRead(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_cacheRead(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeData_cacheRead(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -338,7 +362,7 @@ mod bridge {
     /// `requestJson` is the same document plus `"text"` or `"dataBase64"`; answers `{"ok":true}`.
     /// Java signature: String cacheWrite(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_cacheWrite(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeData_cacheWrite(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -347,11 +371,10 @@ mod bridge {
         jstr(&mut env, &crate::ffi::cache_write_json(&input))
     }
 
-
     /// The keys currently on disk, sorted.
     /// Java signature: String cacheKeys(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_cacheKeys(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeData_cacheKeys(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -363,7 +386,7 @@ mod bridge {
     /// Remove one cache entry.
     /// Java signature: String cacheDelete(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_cacheDelete(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeData_cacheDelete(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -372,19 +395,15 @@ mod bridge {
         jstr(&mut env, &crate::ffi::cache_delete_json(&input))
     }
 
-    /// Version string.
-    /// Java signature: String version()
-    #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_version(
-        mut env: JNIEnv,
-        _class: JClass,
-    ) -> jstring {
-        jstr(&mut env, crate::ffi::CORE_VERSION)
-    }
+    // -----------------------------------------------------------------------------------------
+    // NativeSource — third-party HTTP. One request per call: fallback order, shared budgets and
+    // rate limits are orchestration and stay in the caller.
+    // -----------------------------------------------------------------------------------------
+
     /// One Amap reverse-geocode request.
-    /// Java signature: String sourceAmap(String requestJson)
+    /// Java signature: String amap(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_sourceAmap(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeSource_amap(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -394,9 +413,9 @@ mod bridge {
     }
 
     /// One Nominatim reverse-geocode request.
-    /// Java signature: String sourceNominatim(String requestJson)
+    /// Java signature: String nominatim(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_sourceNominatim(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeSource_nominatim(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -406,9 +425,9 @@ mod bridge {
     }
 
     /// One document (a school mod, a debug overlay), as text.
-    /// Java signature: String sourceGeojson(String requestJson)
+    /// Java signature: String geojson(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_sourceGeojson(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeSource_geojson(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -417,11 +436,15 @@ mod bridge {
         jstr(&mut env, &crate::ffi::source_geojson_json(&input))
     }
 
+    // -----------------------------------------------------------------------------------------
+    // NativeSession — session- and run-shaped documents. A caller hands in what the server or its
+    // own cache gave it and reads back a document whose shape is the product.
+    // -----------------------------------------------------------------------------------------
 
     /// The session document a gateway call signs with, built by `session.rs`.
     /// Java signature: String sessionDocument(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_sessionDocument(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeSession_sessionDocument(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -429,10 +452,11 @@ mod bridge {
         let input = input_str(&mut env, &request);
         jstr(&mut env, &crate::ffi::session_document_json(&input))
     }
+
     /// The live run's checkpoint progress: which points are passed, and which one is next.
     /// Java signature: String checkpoints(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_checkpoints(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeSession_checkpoints(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -445,7 +469,7 @@ mod bridge {
     /// The client decides from this whether a download is needed and which ref to switch to.
     /// Java signature: String schoolModManifest(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_schoolModManifest(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeSession_schoolModManifest(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -457,7 +481,7 @@ mod bridge {
     /// Download: the mod file at a chosen ref (or the newest), parsed attributes included.
     /// Java signature: String schoolModDownload(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_schoolModDownload(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeSession_schoolModDownload(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
@@ -469,13 +493,28 @@ mod bridge {
     /// Parse: a cached mod text, read into the session's attributes. No network.
     /// Java signature: String schoolModParse(String requestJson)
     #[no_mangle]
-    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_schoolModParse(
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeSession_schoolModParse(
         mut env: JNIEnv,
         _class: JClass,
         request: JString,
     ) -> jstring {
         let input = input_str(&mut env, &request);
         jstr(&mut env, &crate::ffi::school_mod_parse_json(&input))
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // NativeCore — the build stamp and the one piece of process-wide transport config. Deliberately
+    // the smallest object: everything protocol-shaped lives in its own layer above.
+    // -----------------------------------------------------------------------------------------
+
+    /// Version string.
+    /// Java signature: String version()
+    #[no_mangle]
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeCore_version(
+        mut env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        jstr(&mut env, crate::ffi::CORE_VERSION)
     }
 
     /// Set the HTTP proxy every core HTTP call goes through. `""` clears it.
