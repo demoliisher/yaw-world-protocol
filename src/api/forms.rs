@@ -87,6 +87,7 @@ pub fn record_detail_form(detail: &Value) -> Value {
             "statusInfo": text_field(obj, &["statusInfo"]),
             "appealStatus": int_field(obj, &["appealStatus"]).unwrap_or(0),
             "canAppeal": int_field(obj, &["canAppeal"]).unwrap_or(0) == 1,
+            "cheat": int_field(obj, &["isCheat"]).unwrap_or(0) == 1,
             "totalAscentMeters": int_field(obj, &["totalAscent"]).unwrap_or(0),
             "averagePowerWatts": int_field(obj, &["avgPower"]).unwrap_or(0),
             "complete": bool_field(obj, &["complete"]).unwrap_or(false),
@@ -108,6 +109,15 @@ struct HistoryRowFields {
     invalid: bool,
 }
 
+/// The server's own review verdict on a list row. `status` is `0` on every normal run and
+/// non-zero once a review (the monthly patrol included) withdraws the run; `appealStatus == 4`
+/// is 申诉未通过. 2026-12-08 live sample: `status=2, appealStatus=4` on the row the official page
+/// badges 无效, alongside `complete=true` — the automatic flag alone does not carry it.
+fn official_review_invalid(obj: &serde_json::Map<String, Value>) -> bool {
+    int_field(obj, &["status"]).unwrap_or(0) != 0
+        || int_field(obj, &["appealStatus"]).unwrap_or(0) == 4
+}
+
 fn history_row_fields(bean: &Value, rule: &credited::CreditedRule, zone_offset: i64) -> Option<HistoryRowFields> {
     let obj = bean.as_object()?;
     let start = int_field(obj, &["startTime"]).unwrap_or(0);
@@ -123,7 +133,8 @@ fn history_row_fields(bean: &Value, rule: &credited::CreditedRule, zone_offset: 
     let valid_dis = int_field(obj, &["validDis"]).filter(|value| *value > 0).unwrap_or(total_dis);
     let complete = bool_field(obj, &["complete"]).unwrap_or(false);
     let start_millis = epoch_to_millis(start);
-    let invalid = credited::invalid_run(complete, rule, start_millis, zone_offset);
+    let invalid = credited::invalid_run(complete, rule, start_millis, zone_offset)
+        || official_review_invalid(obj);
     let _row = credited::Row {
         id: id.clone(),
         start_millis,
@@ -198,16 +209,22 @@ pub fn history_form(input: &str) -> String {
         })
         .collect();
     let credited = credited::of_days(&day_rows, &rule.bounds, zone_offset);
-    let credited_by_index: Vec<i64> = credited
-        .iter()
-        .map(|(id, value)| parsed.iter().find(|fields| &fields.id == *id).map(|_| *value).unwrap_or(0))
-        .collect();
+    // `of_days` answers in day-group order (oldest day first, each day in start order), while
+    // `parsed` keeps the server's page order (newest first). Join by id — zipping the two
+    // sequences hands every row the value of a different day.
+    let mut credited_by_id: std::collections::HashMap<&str, i64> =
+        std::collections::HashMap::with_capacity(credited.len());
+    for (id, value) in &credited {
+        credited_by_id.insert(id, *value);
+    }
     let rows: Vec<Value> = parsed
         .iter()
-        .zip(credited_by_index.iter())
-        .map(|(fields, credited_value)| history_row_value(fields, *credited_value))
+        .map(|fields| {
+            let value = credited_by_id.get(fields.id.as_str()).copied().unwrap_or(0);
+            history_row_value(fields, value)
+        })
         .collect();
-    let credited_total: i64 = credited_by_index.iter().sum();
+    let credited_total: i64 = credited.iter().map(|(_, value)| *value).sum();
     json!({ "rows": rows, "creditedTotal": credited_total }).to_string()
 }
 
@@ -416,6 +433,11 @@ mod tests {
         assert_eq!(record["paceSecondsPerKm"], 8.2 * 60.0, "min/km ×60 → s/km（浮点原样带过，渲染层圆整）");
         assert_eq!(record["canAppeal"], false);
         assert_eq!(record["complete"], true);
+        assert_eq!(record["cheat"], false, "no isCheat key reads as not flagged");
+        // A detail the patrol flagged: isCheat carries the review verdict.
+        let flagged: Value =
+            serde_json::from_str(&record_detail_form(&json!({"startTime": 1_760_000_000, "isCheat": 1})).to_string()).unwrap();
+        assert_eq!(flagged["record"]["cheat"], true);
         // No start time: the caller renders nothing.
         let answer: Value = serde_json::from_str(&record_detail_form(&json!({"rrid": 7})).to_string()).unwrap();
         assert!(answer["record"].is_null());
@@ -451,6 +473,54 @@ mod tests {
         });
         let answer: Value = serde_json::from_str(&history_form(&bad.to_string())).unwrap();
         assert!(answer["error"].as_str().unwrap().contains("validTime"));
+    }
+
+    #[test]
+    fn the_history_table_keeps_each_days_credit_on_its_own_row() {
+        // The server answers newest first; the day-cap engine answers oldest day first. Every
+        // row must still receive its own value (the 2026-12-08 phone report: the whole table
+        // showed the reversed list's numbers).
+        let request = json!({
+            "records": [
+                {"uuid": "newest", "rrid": 1, "startTime": 1_760_086_400, "totalDis": 8305, "validDis": 8305, "totalTime": 3600, "complete": true},
+                {"uuid": "late", "rrid": 2, "startTime": 1_760_007_200, "totalDis": 5099, "validDis": 5099, "totalTime": 1800, "complete": true},
+                {"uuid": "early", "rrid": 3, "startTime": 1_760_000_000, "totalDis": 6760, "validDis": 6760, "totalTime": 1800, "complete": true},
+            ],
+            "mod": r#"{"policy":[{"minDistance":1500,"dayGoal":8000.0},{"minDistance":1500,"dayGoal":8000.0}]}"#,
+            "sex": 1, "zoneOffsetSeconds": 28800,
+        });
+        let answer: Value = serde_json::from_str(&history_form(&request.to_string())).unwrap();
+        let rows = answer["rows"].as_array().unwrap();
+        assert_eq!(rows[0]["id"], "newest");
+        assert_eq!(rows[0]["credited"], 8000, "its own single-day run, capped");
+        assert_eq!(rows[1]["id"], "late");
+        assert_eq!(rows[1]["credited"], 1240, "the day's remainder after the earlier run");
+        assert_eq!(rows[2]["id"], "early");
+        assert_eq!(rows[2]["credited"], 6760);
+        assert_eq!(answer["creditedTotal"], 16_000i64);
+    }
+
+    #[test]
+    fn the_official_review_verdict_withdraws_a_complete_run() {
+        // 2026-12-08 live: the patrol-flagged run keeps complete=true; the list's status=2 and
+        // appealStatus=4 carry the verdict (detail: isCheat=1, 可疑). A complete run with an
+        // unsuccessfully appealed review counts the same way.
+        let request = json!({
+            "records": [
+                {"uuid": "flagged", "rrid": 1, "startTime": 1_760_000_000, "totalDis": 7956, "validDis": 7956, "totalTime": 3000, "complete": true, "status": 2, "appealStatus": 4},
+                {"uuid": "appeal-only", "rrid": 2, "startTime": 1_760_100_000, "totalDis": 5000, "validDis": 5000, "totalTime": 1800, "complete": true, "status": 0, "appealStatus": 4},
+                {"uuid": "normal", "rrid": 3, "startTime": 1_760_200_000, "totalDis": 5000, "validDis": 5000, "totalTime": 1800, "complete": true, "status": 0, "appealStatus": 0},
+            ],
+            "mod": "", "sex": 1, "zoneOffsetSeconds": 28800,
+        });
+        let answer: Value = serde_json::from_str(&history_form(&request.to_string())).unwrap();
+        let rows = answer["rows"].as_array().unwrap();
+        assert_eq!(rows[0]["invalid"], true);
+        assert_eq!(rows[0]["credited"], 0, "a withdrawn run spends no day budget");
+        assert_eq!(rows[1]["invalid"], true, "appeal rejected withdraws it even with status 0");
+        assert_eq!(rows[2]["invalid"], false);
+        assert_eq!(rows[2]["credited"], 5000);
+        assert_eq!(answer["creditedTotal"], 5000i64);
     }
 
     #[test]
