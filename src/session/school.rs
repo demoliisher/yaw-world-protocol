@@ -225,19 +225,14 @@ pub struct ValidDateSpan {
     pub end: String,
 }
 
-/// `meta.address`: the campus's administrative segments, verbatim from the reverse geocoder.
+/// `meta.address`: the campus's address **as one string, verbatim from the official client's
+/// records page** — the format the server has already accepted for a scored run (usually the
+/// prefecture-city name, "中山市"; another campus may show a district or a full path: copy it,
+/// level included).
 ///
-/// The three segments name divisions at province / prefecture-city / **county** level. A level
-/// with no administrative unit is the empty string — a 直筒子市 (中山、东莞) records
-/// `district: ""`, never a town or street name. The upload's `address` field reads `city`:
-/// a campus run's answer is the campus's own segments, so the value rides the mod instead of a
-/// per-run reverse geocode.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ModAddress {
-    pub province: String,
-    pub city: String,
-    pub district: String,
-}
+/// It rides the mod because a campus run's answer is the campus's own address — more constant
+/// than the mod's `policy` or `fence` — so the client reads it instead of reverse-geocoding
+/// per run.
 
 /// The parsed mod: the attributes a session reads off its campus.
 ///
@@ -262,12 +257,12 @@ pub struct SchoolModDoc {
     pub roads: serde_json::Value,
     /// `meta.updatedAt` when the mod carries one.
     pub updated_at: Option<String>,
-    /// `meta.address` when the mod carries one — the campus's administrative segments. Older
-    /// mods predate the field: it is **omitted from the answer** (not serialized as `null`), so a
-    /// Gson caller that reads it as an object cannot trip over a `JsonNull`. The upload then
-    /// writes the official empty-geocode failure state.
+    /// `meta.address` when the mod carries one — the campus's address string, verbatim from the
+    /// official records page. Older mods predate the field: it is **omitted from the answer**
+    /// (not serialized as `null`), so a Gson caller that reads it as a string cannot trip over a
+    /// `JsonNull`. The upload then writes the official empty-geocode failure state.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub address: Option<ModAddress>,
+    pub address: Option<String>,
 }
 
 /// Why a document is not a usable mod: the missing section's own name.
@@ -350,9 +345,12 @@ pub fn parse_mod(text: &str) -> Result<SchoolModDoc, String> {
     let address = obj
         .get("meta")
         .and_then(|m| m.get("address"))
-        .map(|value| serde_json::from_value::<ModAddress>(value.clone()))
-        .transpose()
-        .map_err(|e| format!("meta.address: {e}"))?;
+        .map(|value| {
+            value.as_str().map(str::to_string).ok_or_else(|| {
+                "meta.address: not a string — the contract is one verbatim string".to_string()
+            })
+        })
+        .transpose()?;
 
     Ok(SchoolModDoc {
         school: school.to_string(),
@@ -503,7 +501,7 @@ mod tests {
     fn meta_address_rides_the_doc_when_the_mod_carries_it() {
         let text = serde_json::json!({
             "meta": {"school": "Test University Main Campus",
-                     "address": {"province": "广东省", "city": "中山市", "district": ""}},
+                     "address": "中山市"},
             "policy": [
                 {"dayGoal": 5000.0, "validTime": [{"start": "06:00:00", "end": "21:00:00"}]},
                 {"dayGoal": 8000.0}
@@ -513,9 +511,27 @@ mod tests {
         })
         .to_string();
         let address = parse_mod(&text).expect("parse").address.expect("address");
-        assert_eq!(address.province, "广东省");
-        assert_eq!(address.city, "中山市");
-        assert_eq!(address.district, "", "a 直筒子市 has no county level: empty, never a street");
+        // Verbatim from the official records page — the server's own accepted spelling.
+        assert_eq!(address, "中山市");
+    }
+
+    #[test]
+    fn a_structured_address_is_a_named_error() {
+        // The three-segment shape was the old contract; an author pasting it gets an error that
+        // names the field and the expected shape, not a silent misread.
+        let text = serde_json::json!({
+            "meta": {"school": "Test University Main Campus",
+                     "address": {"province": "广东省", "city": "中山市", "district": ""}},
+            "policy": [
+                {"dayGoal": 5000.0, "validTime": [{"start": "06:00:00", "end": "21:00:00"}]},
+                {"dayGoal": 8000.0}
+            ],
+            "fence": {"points": [[22.4, 113.4], [22.5, 113.4], [22.5, 113.5]]},
+            "roads": {"type": "FeatureCollection", "features": []}
+        })
+        .to_string();
+        let error = parse_mod(&text).expect_err("the structured shape is refused");
+        assert!(error.contains("meta.address"), "{error}");
     }
 
     #[test]

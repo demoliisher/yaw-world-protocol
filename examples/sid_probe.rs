@@ -56,9 +56,24 @@ fn main() {
                     }
                 }
             }
+            Value::Array(items) => {
+                for (i, x) in items.iter().enumerate() {
+                    walk(x, &format!("{path}[{i}]"));
+                }
+            }
             _ => {}
         }
     }
     walk(&data, "data");
+
+    // v41 学期列表：找上一学期的 sid。
+    let v41 = protocol::api::api_call(
+        &client,
+        &session,
+        &CallRequest::new(&endpoints::PERSONAL_SEMESTER_INFO, "{\"sid\":0}"),
+    );
+    println!("== v41 personalSemesterInfo: status={} error={} message={}", v41.status, v41.error, v41.message);
+    let v41_data: Value = serde_json::from_str(v41.data_json.as_deref().unwrap_or("{}")).unwrap_or(Value::Null);
+    println!("(v41 raw first 400): {}", v41_data.to_string().chars().take(400).collect::<String>());
     println!("(raw first 200 chars): {}", &text.chars().take(200).collect::<String>());
 }
