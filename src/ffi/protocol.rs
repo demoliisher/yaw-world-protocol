@@ -11,7 +11,7 @@
 
 use serde_json::json;
 
-use super::err;
+use super::{err, parse_str};
 
 /// `NativeCore.buildRunPacket`: a `ReportInput` and its ids → the upload body, envelope, object
 /// key and every total the client displays. The only copy of the packet construction there is.
@@ -39,6 +39,10 @@ pub fn build_run_packet_json(input: &str) -> String {
 }
 
 fn packet_json(report: &crate::api::report::Report) -> String {
+    packet_value(report).to_string()
+}
+
+fn packet_value(report: &crate::api::report::Report) -> serde_json::Value {
     use crate::api::report::json::{JObj, JVal};
 
     let mut sign_fields = JObj::new();
@@ -75,8 +79,12 @@ fn packet_json(report: &crate::api::report::Report) -> String {
             "status",
             JVal::Int(crate::api::report::status_of(report.use_mobility_tools) as i64),
         );
-    out.to_json()
+    serde_json::from_str(&out.to_json()).expect("the packet document is strict JSON")
 }
+
+
+
+
 
 /// `NativeCore.apiCall`: one prepared gateway request, request and answer both formed here.
 pub fn api_call_json(input: &str) -> String {
@@ -295,7 +303,7 @@ fn api_prepared(input: &str) -> Result<crate::api::PreparedCall, String> {
 }
 
 /// The `session` member of an input document. Every export needs one and none may invent it.
-fn session_of(request: &serde_json::Value) -> Result<crate::session::Session, String> {
+pub(super) fn session_of(request: &serde_json::Value) -> Result<crate::session::Session, String> {
     let session_text = request.get("session").ok_or("missing session")?.to_string();
     crate::session::Session::from_json(&session_text).map_err(|error| error.to_string())
 }
@@ -336,5 +344,116 @@ fn api_request_value(prepared: &crate::api::PreparedCall) -> serde_json::Value {
         });
     }
     out
+}
+
+
+/// Body of the JNI `savedRunPacket` export: a stored run as it sits on disk
+/// (`TrackStore.StoredRun`) + the upload context → the packet, with the packet input document
+/// and the minted snapshot carried alongside so the caller can persist the latter for retries.
+///
+/// Request: `{"savedRun":<StoredRun 原样 JSON>,"context":{uid,unauthorized,address,
+/// zoneOffsetSeconds,selDistance,policy,selMinRunTimeSeconds,timeInterval,unqualifiedRate,
+/// stepBottom,intervalStepModel,speedStandard,speedTop,stepTop,teacherName,weightKg,male,
+/// "uuid"?,"nowMillis"?},"rrid","salt5"}`. The answer is `{"reportInput":..,"snapshot":<null 或
+/// 铸造的快照>,"ok":true,"body",..}` — the same packet fields `buildRunPacket` answers with —
+/// or `{"error":..}`. The `snapshot` is present only when the run had none and one was minted;
+/// on the reuse path the caller keeps the stored one.
+pub fn saved_run_packet_json(input: &str) -> String {
+    let request = match parse_str(input) {
+        Ok(value) => value,
+        Err(message) => return err(&message),
+    };
+    let rrid = match request.get("rrid").and_then(|value| value.as_str()) {
+        Some(value) => value.to_string(),
+        None => return err("missing rrid"),
+    };
+    let salt5 = match request.get("salt5").and_then(|value| value.as_str()) {
+        Some(value) => value.to_string(),
+        None => return err("missing salt5"),
+    };
+    let saved_run = match request.get("savedRun") {
+        Some(value) => value,
+        None => return err("missing savedRun"),
+    };
+    let context = match request.get("context") {
+        Some(value) => value,
+        None => return err("missing context"),
+    };
+    // Gson 写出的存档可能带 NaN 字面量（精度列），宽容读进严格 JSON 再解析。成员是
+    // 「装着文档的字符串」时先解一层——调用方用 addProperty 递进来的就是这种形状。
+    let saved_run = match saved_run {
+        serde_json::Value::String(text) => match crate::api::report::savedrun::parse_lenient(&text) {
+            Ok(value) => value,
+            Err(cause) => return err(&format!("savedRun: {cause}")),
+        },
+        other => match serde_json::to_string(&other).map_err(|cause| format!("savedRun: {cause}")) {
+            Ok(text) => match crate::api::report::savedrun::parse_lenient(&text) {
+                Ok(value) => value,
+                Err(cause) => return err(&format!("savedRun: {cause}")),
+            },
+            Err(cause) => return err(&cause),
+        },
+    };
+    let run = match serde_json::from_value::<crate::api::report::savedrun::StoredRun>(saved_run) {
+        Ok(run) => run,
+        Err(error) => return err(&format!("savedRun: {error}")),
+    };
+    let context =
+        match serde_json::from_value::<crate::api::report::savedrun::RunContext>(context.clone()) {
+            Ok(context) => context,
+            Err(error) => return err(&format!("context: {error}")),
+        };
+    let (report_input, minted) = match crate::api::report::savedrun::saved_run_input(&run, &context) {
+        Ok(pair) => pair,
+        Err(cause) => return err(&cause),
+    };
+    let parsed_input = match serde_json::from_value::<crate::api::report::ReportInput>(report_input.clone()) {
+        Ok(parsed) => parsed,
+        Err(error) => return err(&format!("input: {error}")),
+    };
+    let report = crate::api::report::build_report(&parsed_input, &rrid, &salt5);
+    let mut out = packet_value(&report);
+    let fields = out.as_object_mut().unwrap();
+    fields.insert("reportInput".into(), report_input);
+    fields.insert("snapshot".into(), serde_json::to_value(minted).unwrap_or(serde_json::Value::Null));
+    out.to_string()
+}
+
+/// Body of the JNI `obsPutTicketBody` export: the write path's presigned-PUT ticket body —
+/// the four keys the official client sends (`bucketName` the write path's constant,
+/// `method: Put`, `contentType: text/plain`), in its order.
+pub fn obs_put_ticket_body_json(input: &str) -> String {
+    let request: serde_json::Value = match serde_json::from_str(input) {
+        Ok(value) => value,
+        Err(error) => return err(&format!("invalid input: {error}")),
+    };
+    let object_key = match request.get("objectKey").and_then(serde_json::Value::as_str) {
+        Some(key) if !key.is_empty() => key.to_string(),
+        _ => return err("missing objectKey"),
+    };
+    // 与其它门同一形状：一个对象包住正文，调用方先查 error 再取 body。
+    json!({ "ok": true, "body": crate::api::obs_read::put_ticket_body(&object_key) }).to_string()
+}
+
+/// Body of the JNI `obsTicketParse` export: the server's `obs/temporary/url` `data` in, the
+/// ticket out — see `api/obs_read.rs`'s `parse_ticket`.
+pub fn obs_ticket_parse_json(input: &str) -> String {
+    let request: serde_json::Value = match serde_json::from_str(input) {
+        Ok(value) => value,
+        Err(error) => return err(&format!("invalid input: {error}")),
+    };
+    let data = match request.get("data").and_then(serde_json::Value::as_str) {
+        Some(data) => data,
+        None => return err("missing data"),
+    };
+    let (ticket, note) = crate::api::obs_read::parse_ticket(data);
+    json!({
+        "ticket": ticket.map(|ticket| json!({
+            "signedUrl": ticket.signed_url,
+            "headers": ticket.headers.iter().map(|(name, value)| json!({"name": name, "value": value})).collect::<Vec<_>>(),
+        })),
+        "note": note,
+    })
+    .to_string()
 }
 

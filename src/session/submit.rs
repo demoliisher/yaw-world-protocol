@@ -697,6 +697,7 @@ impl From<CoreInput> for ReportInput {
             weight_kg: core.weight_kg,
             male: core.male,
             windows: core.windows,
+            fences: Vec::new(),
             unqualified_rate: core.unqualified_rate,
             open_time_interval: core.open_time_interval,
             step_bottom: core.step_bottom,

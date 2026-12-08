@@ -276,3 +276,203 @@ fn value_of(request: &serde_json::Value) -> Result<Vec<u8>, String> {
     Err("missing text or dataBase64".to_string())
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// The credited-mileage table (`core/src/data/credited.rs`).
+//
+// The server's scored-mileage semantics the client used to re-derive in Kotlin
+// (`CreditedMileage` + `SchoolModState.isInvalidRun`): per record, whether the server keeps it
+// out of the mileage, and how much of its distance survives the floor and the day's shared cap.
+// Two doors over one engine: the history page's whole list, and the "already credited today"
+// number the sim page's preview subtracts from the cap. The caller owns the records (its
+// accumulated pages, or today's slice) and the device's UTC offset; the mod text is read
+// leniently — absent or unparsable means no bounds and no windows, exactly what the Kotlin
+// originals rendered while the mod was still loading.
+// ---------------------------------------------------------------------------------------------
+
+/// Shared body of [`history_table_json`] and [`credited_today_json`].
+///
+/// Request: `{"records":[{"id":..,"complete":..,"startMillis":..,"validDistanceMeters":..}…],
+/// "mod":<school mod text>,"sex":<0|1>,"zoneOffsetSeconds":<device UTC offset>}`. The answer is
+/// `{"rows":{"<id>":{"credited":<metres>,"invalid":<bool>}},"creditedTotal":<metres>}`, or
+/// `{"error":..}`.
+pub fn credited_table_json(input: &str) -> String {
+    let request = match parse_str(input) {
+        Ok(value) => value,
+        Err(message) => return err(&message),
+    };
+    let records = match request.get("records").and_then(serde_json::Value::as_array) {
+        Some(records) => records,
+        None => return err("missing records"),
+    };
+    let zone_offset = match request.get("zoneOffsetSeconds").and_then(serde_json::Value::as_i64) {
+        Some(offset) => offset,
+        None => return err("missing zoneOffsetSeconds"),
+    };
+    let mut parsed = Vec::with_capacity(records.len());
+    for record in records {
+        let id = match record.get("id").and_then(serde_json::Value::as_str) {
+            Some(id) => id.to_string(),
+            None => return err("record missing id"),
+        };
+        let start = match record.get("startMillis").and_then(serde_json::Value::as_i64) {
+            Some(start) => start,
+            None => return err("record missing startMillis"),
+        };
+        let complete = record
+            .get("complete")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let distance = record
+            .get("validDistanceMeters")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        parsed.push((id, complete, start, distance));
+    }
+    let mod_text = request.get("mod").and_then(serde_json::Value::as_str).unwrap_or("");
+    let sex = request.get("sex").and_then(serde_json::Value::as_u64).unwrap_or(1) as usize;
+    let rule = match crate::data::credited::rule_from_mod_text(mod_text, sex) {
+        Ok(rule) => rule,
+        Err(cause) => return err(&cause),
+    };
+    let rows: Vec<crate::data::credited::Row> = parsed
+        .into_iter()
+        .map(|(id, complete, start, distance)| crate::data::credited::Row {
+            invalid: crate::data::credited::invalid_run(complete, &rule, start, zone_offset),
+            id,
+            start_millis: start,
+            distance_meters: distance,
+        })
+        .collect();
+    let credited = crate::data::credited::of_days(&rows, &rule.bounds, zone_offset);
+    let mut credited_by_id = std::collections::HashMap::with_capacity(credited.len());
+    for (id, value) in credited {
+        credited_by_id.insert(id.to_string(), value);
+    }
+    let mut rows_out = serde_json::Map::with_capacity(rows.len());
+    let mut total = 0i64;
+    for row in &rows {
+        let value = credited_by_id.get(&row.id).copied().unwrap_or(0);
+        total += value;
+        rows_out.insert(
+            row.id.clone(),
+            json!({ "credited": value, "invalid": row.invalid }),
+        );
+    }
+    json!({ "rows": rows_out, "creditedTotal": total }).to_string()
+}
+
+/// The history page's per-record stats: the whole loaded list in, every record's credited
+/// mileage and validity out — the numbers beside each card.
+pub fn history_table_json(input: &str) -> String {
+    credited_table_json(input)
+}
+
+/// The "already credited today" number the sim page's preview subtracts from the daily cap.
+/// The caller sends today's records only; the sum is what the server has already paid out.
+pub fn credited_today_json(input: &str) -> String {
+    credited_table_json(input)
+}
+// ---------------------------------------------------------------------------------------------
+// The read-side form tables (`api/forms.rs`).
+//
+// The client's three hand-rolled mappings — the record detail, the history list, the semester
+// card — become one door each: the server's own documents in, the display-shaped fields out.
+// The client keeps the wording; the tables carry the facts and the unit normalisation.
+// ---------------------------------------------------------------------------------------------
+
+/// Body of the JNI `recordDetailForm` export. Request `{"detail":<recordDetail 的 data>}`,
+/// answer `{"record":{...}|null}` — see `api/forms.rs`.
+pub fn record_detail_form_json(input: &str) -> String {
+    let request: serde_json::Value = match serde_json::from_str(input) {
+        Ok(value) => value,
+        Err(error) => return err(&format!("invalid input: {error}")),
+    };
+    let detail = match request.get("detail") {
+        Some(value) if !value.is_null() => value.clone(),
+        _ => serde_json::json!({}),
+    };
+    crate::api::forms::record_detail_form(&detail).to_string()
+}
+
+/// Body of the JNI `historyForm` export — the list rows with their credited verdicts. Request
+/// `{"records":[…],"mod","sex","zoneOffsetSeconds"}`; the request/answer contract is on
+/// [`history_form`].
+pub fn history_form_json(input: &str) -> String {
+    crate::api::forms::history_form(input)
+}
+
+/// Body of the JNI `semesterCard` export — the card's derivations. Request/answer contract is
+/// on [`semester_card`].
+pub fn semester_card_json(input: &str) -> String {
+    crate::api::forms::semester_card(input)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The run-completion verdicts (`data/verdict.rs`).
+//
+// The client's `RunCompletion` (`isUploadable` guard + the per-policy status machines
+// `CreditRunPIml.getSportRecord` signs from) becomes one door. `uploadable` needs only the two
+// run totals — the upload queue and the sim page's gate call it on its own — while the verdict
+// additionally takes the checkpoint list and the rule the run was started under. The answer
+// carries `complete`/`unCompleteReason` only when a verdict was asked for, so the two callers'
+// shapes stay distinct.
+// ---------------------------------------------------------------------------------------------
+
+/// Request: `{"durationSeconds","distanceMeters","checkpoints"?:[{"isPass","isFixed","position"}…],
+/// "selDistanceMeters"?,"selRunTimeSeconds"?,"policy"?,"destinationDistanceMeters"?}`. A
+/// `destinationDistanceMeters` that is absent or not a number (Kotlin cannot serialise `NaN`)
+/// reads as "no last fix". The answer is `{"uploadable":<bool>}` plus, when `checkpoints` came
+/// in, `{"complete":<bool>,"unCompleteReason":<int>}` — or `{"error":..}`.
+pub fn run_verdict_json(input: &str) -> String {
+    let request = match parse_str(input) {
+        Ok(value) => value,
+        Err(message) => return err(&message),
+    };
+    let duration = match request.get("durationSeconds").and_then(serde_json::Value::as_i64) {
+        Some(duration) => duration,
+        None => return err("missing durationSeconds"),
+    };
+    let distance = match request.get("distanceMeters").and_then(serde_json::Value::as_f64) {
+        Some(distance) => distance,
+        None => return err("missing distanceMeters"),
+    };
+    let mut out = json!({ "uploadable": crate::data::verdict::uploadable(duration, distance) });
+    let checkpoints = match request.get("checkpoints") {
+        Some(serde_json::Value::Null) | None => return out.to_string(),
+        Some(value) => value,
+    };
+    let policy = match request.get("policy").and_then(serde_json::Value::as_i64) {
+        Some(policy) => policy as i32,
+        None => return err("missing policy"),
+    };
+    let mut parsed = Vec::new();
+    for (index, checkpoint) in checkpoints.as_array().map(Vec::as_slice).unwrap_or(&[]).iter().enumerate() {
+        let position = match checkpoint.get("position").and_then(serde_json::Value::as_i64) {
+            Some(position) => position as i32,
+            None => return err(&format!("checkpoint {index} missing position")),
+        };
+        parsed.push(crate::data::verdict::CheckpointVerdict {
+            is_pass: checkpoint.get("isPass").and_then(serde_json::Value::as_bool).unwrap_or(false),
+            is_fixed: checkpoint.get("isFixed").and_then(serde_json::Value::as_bool).unwrap_or(false),
+            position,
+        });
+    }
+    let sel_distance = request.get("selDistanceMeters").and_then(serde_json::Value::as_i64).unwrap_or(0) as i32;
+    let sel_run_time = request.get("selRunTimeSeconds").and_then(serde_json::Value::as_i64).unwrap_or(0) as i32;
+    let destination_distance = request.get("destinationDistanceMeters").and_then(serde_json::Value::as_f64).unwrap_or(f64::NAN);
+    let verdict = crate::data::verdict::outcome(
+        duration,
+        distance,
+        sel_distance,
+        sel_run_time,
+        &parsed,
+        policy,
+        destination_distance,
+    );
+    let fields = out.as_object_mut().unwrap();
+    fields.insert("complete".into(), json!(verdict.complete));
+    fields.insert("unCompleteReason".into(), json!(verdict.un_complete_reason));
+    out.to_string()
+}
+

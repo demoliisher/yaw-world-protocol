@@ -20,6 +20,7 @@ pub mod json;
 pub mod laps;
 pub mod packet;
 pub mod rows;
+pub mod savedrun;
 pub mod segments;
 pub mod series;
 
@@ -121,6 +122,11 @@ pub struct ReportInput {
     pub five_points: Vec<FivePoint>,
     #[serde(default)]
     pub geo_fences_json: String,
+    /// The selected area's rings as sent (`RunFence`s), for a caller that has the fences rather
+    /// than the server's own blob; the blob is then built here. Empty keeps `geoFencesJson`'s
+    /// stored text.
+    #[serde(default)]
+    pub fences: Vec<packet::FenceDoc>,
     #[serde(default = "minus_one")]
     pub run_area_id: i64,
     #[serde(default)]
@@ -583,6 +589,7 @@ mod tests {
             address: "广东省深圳市南山区".to_string(),
             five_points: Vec::new(),
             geo_fences_json: String::new(),
+            fences: Vec::new(),
             run_area_id: -1,
             freedom_electronic_fence: false,
             sel_distance: 2000,

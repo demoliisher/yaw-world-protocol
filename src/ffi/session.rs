@@ -9,6 +9,7 @@
 use serde_json::json;
 
 use super::{err, millis_or, parse_str};
+use super::protocol::session_of;
 
 /// `NativeCore.sessionDocument`: a saved session → the one document shape a session takes.
 pub fn session_document_json(input: &str) -> String {
@@ -395,5 +396,183 @@ pub fn school_mod_parse_json(input: &str) -> String {
         },
         Err(cause) => err(&cause),
     }
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// The mod's two admission verdicts (`data/credited.rs`'s `covers_start` / `covers_season`).
+//
+// One door over the same rule read the credited table uses, replacing the client's third copy
+// (`SchoolModState.coversStart` / `coversSeason` / `isInvalidRun`): whether a run's start falls
+// inside one `validTime` window, and whether it falls inside the `validDate` season. Each
+// verdict is tri-state — `null` when the rule carries none of that threshold, so "no rule" and
+// "outside" stay distinguishable.
+// ---------------------------------------------------------------------------------------------
+
+/// Request: `{"text":<school mod 原文>,"startMillis":<开跑时刻>,"zoneOffsetSeconds":<UTC 偏移秒>}`
+/// （`sex` 可省，窗口与学期都是校区级字段，两种原文读取口径一致）。返回
+/// `{"inValidTime":<bool|null>,"inValidDate":<bool|null>}`，或 `{"error":..}`——窗口或学期
+/// 字段残缺时报错，与客户端原读法（`LocalTime.parse`/`LocalDate.parse` 会抛）一致。
+pub fn mod_covers_json(input: &str) -> String {
+    let request = match parse_str(input) {
+        Ok(value) => value,
+        Err(message) => return err(&message),
+    };
+    let start = match request.get("startMillis").and_then(serde_json::Value::as_i64) {
+        Some(start) => start,
+        None => return err("missing startMillis"),
+    };
+    let zone_offset = match request.get("zoneOffsetSeconds").and_then(serde_json::Value::as_i64) {
+        Some(offset) => offset,
+        None => return err("missing zoneOffsetSeconds"),
+    };
+    let text = request.get("text").and_then(serde_json::Value::as_str).unwrap_or("");
+    let sex = request.get("sex").and_then(serde_json::Value::as_u64).unwrap_or(1) as usize;
+    let rule = match crate::data::credited::rule_from_mod_text(text, sex) {
+        Ok(rule) => rule,
+        Err(cause) => return err(&cause),
+    };
+    json!({
+        "inValidTime": crate::data::credited::covers_start(&rule, start, zone_offset),
+        "inValidDate": crate::data::credited::covers_season(&rule, start, zone_offset),
+    })
+    .to_string()
+}
+
+// ---------------------------------------------------------------------------------------------
+// The run-chain request doors (`api/points.rs`).
+//
+// The last call the client still assembled in Kotlin — the five-point request, body and `sign`
+// built by hand — plus the `runModePolicy` read, each answered with the call's own result
+// document and the answer's table form in one door, so the caller reads fields and renders.
+// ---------------------------------------------------------------------------------------------
+
+/// Body of the JNI `fivePoint` export.
+///
+/// Request: `{"session":<会话文档>,"longitude","latitude","selectedUnid","runAreaId","distance",
+/// "uuid"}`（坐标 GCJ-02，anchor 或围栏质心；`distance` 就是 `runModePolicy.minDistance`，
+/// `{distance}` 占位符与 body 的 `sign` 都按它算）。返回 `{"endpoint","ok","status","error",
+/// "message","dataJson","raw","decrypted","points":[{id,name,gcj02:{latitude,longitude},
+/// radiusMeters,isFixed}…]}`，或 `{"error":..}`。`points` 从应答的 `data` 表里读，解析宽容
+/// （`CheckpointParser` 的口径：认不出的形状答空表，由调用方报「没有点位」）。
+pub fn five_point_json(input: &str) -> String {
+    let request = match parse_str(input) {
+        Ok(value) => value,
+        Err(message) => return err(&message),
+    };
+    let session = match session_of(&request) {
+        Ok(session) => session,
+        Err(error) => return err(&error),
+    };
+    let origin = match (
+        request.get("latitude").and_then(serde_json::Value::as_f64),
+        request.get("longitude").and_then(serde_json::Value::as_f64),
+    ) {
+        (Some(latitude), Some(longitude)) => crate::api::report::GeoPoint { latitude, longitude },
+        _ => return err("missing latitude/longitude"),
+    };
+    let selected_unid = match request.get("selectedUnid").and_then(serde_json::Value::as_i64) {
+        Some(unid) => unid,
+        None => return err("missing selectedUnid"),
+    };
+    let run_area_id = match request.get("runAreaId").and_then(serde_json::Value::as_i64) {
+        Some(id) => id,
+        None => return err("missing runAreaId"),
+    };
+    let distance = match request.get("distance").and_then(serde_json::Value::as_i64) {
+        Some(distance) => distance,
+        None => return err("missing distance"),
+    };
+    let uuid = match request.get("uuid").and_then(serde_json::Value::as_str) {
+        Some(uuid) if !uuid.is_empty() => uuid.to_string(),
+        _ => return err("missing uuid"),
+    };
+    let client = crate::http::UreqHttpClient::new();
+    let result = crate::api::points::five_points(
+        &client,
+        &session,
+        origin,
+        selected_unid,
+        run_area_id,
+        distance,
+        &uuid,
+    );
+    let mut out = result.to_value();
+    let points = result
+        .data_json
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .map(|data| crate::api::points::parse_points(&data))
+        .unwrap_or_default();
+    out.as_object_mut().unwrap().insert(
+        "points".into(),
+        serde_json::Value::Array(points.iter().map(crate::api::points::RunCheckpoint::to_value).collect()),
+    );
+    out.to_string()
+}
+
+/// Body of the JNI `runPolicy` export: the `runModePolicy` read with its rule table.
+///
+/// Request: `{"session":<会话文档>,"selectUnid":<校区 unid>}`。返回该次调用的结果文档外带
+/// `"policy":{policy,minDistance,dayGoal,minRunTime,timeInterval,unqualifiedRate,stepBottom,
+/// intervalStepModel,speedStandard,speedTop,stepTop,freedomElectronicFence,areas[...],
+/// geoFenceUpdateTime,message}`，或 `{"error":..}`——信封层业务错误码（除 0/10000）与缺
+/// `policy` 的应答按客户端原读法报错。
+pub fn run_policy_json(input: &str) -> String {
+    let request = match parse_str(input) {
+        Ok(value) => value,
+        Err(message) => return err(&message),
+    };
+    let session = match session_of(&request) {
+        Ok(session) => session,
+        Err(error) => return err(&error),
+    };
+    let select_unid = match request.get("selectUnid").and_then(serde_json::Value::as_i64) {
+        Some(unid) => unid,
+        None => return err("missing selectUnid"),
+    };
+    let client = crate::http::UreqHttpClient::new();
+    let result = crate::api::points::run_mode_policy(&client, &session, select_unid);
+    // `parseEnvelope`'s gate: a business error code that is neither 0 nor 10000 is a refusal.
+    let error = result.error.trim();
+    if !error.is_empty() && error != "0" && error != "10000" {
+        let message = if result.message.is_empty() {
+            format!("跑法配置返回错误码 {error}")
+        } else {
+            result.message.clone()
+        };
+        return err(&message);
+    }
+    let Some(data_text) = result.data_json.as_deref() else {
+        return err(if result.message.is_empty() { "跑法配置返回为空" } else { result.message.as_str() });
+    };
+    let data = match serde_json::from_str::<serde_json::Value>(data_text) {
+        Ok(data) => data,
+        Err(error) => return err(&format!("跑法配置不是合法 JSON: {error}")),
+    };
+    let table = match crate::api::points::parse_policy(&data) {
+        Ok(table) => table,
+        Err(cause) => return err(&cause),
+    };
+    let mut out = result.to_value();
+    out.as_object_mut().unwrap().insert("policy".into(), table.to_value());
+    out.to_string()
+}
+/// Body of the JNI `geoFencesJson` export: the selected area's rings in, the
+/// `SportRecord.geoFencesJson` blob out — the `RunGeoFences.json` projection the client made.
+/// Request `{"fences":[{id,name,points:[{latitude,longitude}],"barePoints"?:[...]}]}`,
+/// answer `{"geoFencesJson":"<blob>"}`.
+pub fn geo_fences_json(input: &str) -> String {
+    let request: serde_json::Value = match serde_json::from_str(input) {
+        Ok(value) => value,
+        Err(error) => return err(&format!("invalid input: {error}")),
+    };
+    let fences = match serde_json::from_value::<Vec<crate::api::report::packet::FenceDoc>>(
+        request.get("fences").cloned().unwrap_or(serde_json::Value::Null),
+    ) {
+        Ok(fences) => fences,
+        Err(error) => return err(&format!("fences: {error}")),
+    };
+    json!({ "geoFencesJson": crate::api::report::packet::fences_blob(&fences) }).to_string()
 }
 
