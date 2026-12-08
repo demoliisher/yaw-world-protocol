@@ -92,33 +92,16 @@ pub fn date_string_to_day(text: &str) -> Option<i64> {
     Some(days_from_civil(year, month, day))
 }
 
-/// One `validTime` span's `{"start","end"}` clock strings as seconds-of-day; both edges kept.
-fn clock_span(span: &serde_json::Value) -> Option<(i64, i64)> {
-    let seconds = |key: &str| -> Option<i64> {
-        let text = span.get(key)?.as_str()?;
-        let mut parts = text.splitn(3, ':');
-        let hour: i64 = parts.next()?.parse().ok()?;
-        let minute: i64 = parts.next()?.parse().ok()?;
-        let second: i64 = parts.next()?.parse().ok()?;
-        if parts.next().is_some() || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 {
-            return None;
-        }
-        Some(hour * 3600 + minute * 60 + second)
-    };
-    let start = seconds("start")?;
-    let end = seconds("end")?;
-    Some((start, end))
-}
-
-/// The rule out of the mod text, leniently: blank or unparsable text, a missing `policy` slot or
+/// The rule out of the mod text, leniently: blank or unparsable text, a missing `policy` object or
 /// missing fields all read as "absent" (`0` bounds, no windows) — never an error. The client the
 /// semantics are ported from read a blank text the same way (`boundsOf` early-returned an empty
 /// `Bounds`, and its caller's `runCatching` reduced an unparsable text to the same), while a
 /// window with a malformed clock string is refused: the Kotlin original had no reading for one
-/// at all. `sex` indexes `policy` the way the server does (0 female, 1 male).
+/// at all. `sex` indexes `distanceBandBySex` the way the server does (0 female, 1 male).
 ///
-/// The windows come off `policy[0]`: the campus-level config the client read through core's
-/// `schoolModParse`, which takes them from the first slot (both slots carry the same values).
+/// The mod's `policy` is the folded consumer-shaped object the mods repository publishes; the
+/// windows come off `timeWindows` and the season off `semesterWindows[0]` (newest first) —
+/// campus-level config, one read serves every sex.
 pub fn rule_from_mod_text(text: &str, sex: usize) -> Result<CreditedRule, String> {
     let mut rule = CreditedRule::default();
     let text = text.trim();
@@ -129,53 +112,73 @@ pub fn rule_from_mod_text(text: &str, sex: usize) -> Result<CreditedRule, String
         Ok(root) => root,
         Err(_) => return Ok(rule), // an unparsable text truncates nothing, the client's reading
     };
-    let slot = root
-        .get("policy")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|policy| policy.get(sex))
-        .filter(|slot| slot.is_object());
-    if let Some(slot) = slot {
+    let policy = root.get("policy").filter(|policy| policy.is_object());
+    if let Some(policy) = policy {
+        let distances = policy
+            .get("distanceBandBySex")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|bands| bands.get(sex));
         // Gson's `asInt` / `asDouble.toInt()` truncate; so does the cast, for the positives
         // a distance or a goal is.
-        rule.bounds.min_meters = slot.get("minDistance").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
-        rule.bounds.cap_meters = slot.get("dayGoal").and_then(|v| v.as_f64()).unwrap_or(0.0) as i64;
+        rule.bounds.min_meters = distances
+            .and_then(|band| band.get(0))
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0) as i64;
+        rule.bounds.cap_meters = distances
+            .and_then(|band| band.get(1))
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0) as i64;
     }
-    let windows = root
-        .get("policy")
-        .and_then(serde_json::Value::as_array)
-        .and_then(|policy| policy.first())
-        .and_then(|slot| slot.get("validTime"))
+    let windows = policy
+        .and_then(|policy| policy.get("timeWindows"))
         .and_then(serde_json::Value::as_array);
     if let Some(windows) = windows {
-        for span in windows {
-            match clock_span(span) {
+        for (index, span) in windows.iter().enumerate() {
+            let pair = span.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+                format!("timeWindows[{index}] is not [\"HH:mm:ss\",\"HH:mm:ss\"]")
+            })?;
+            match clock_pair(pair) {
                 Some(pair) => rule.valid_time.push(pair),
-                None => return Err("validTime span is not {\"start\":\"HH:mm:ss\",\"end\":\"HH:mm:ss\"}".to_string()),
+                None => return Err("timeWindows span is not [\"HH:mm:ss\",\"HH:mm:ss\"]".to_string()),
             }
         }
     }
-    // The season off the first slot that carries one (`firstNotNullOfOrNull`'s order), strict:
-    // a malformed date string is refused, the way the client's `LocalDate.parse` would have
-    // thrown on it.
-    if let Some(policy) = root.get("policy").and_then(serde_json::Value::as_array) {
-        for slot in policy {
-            let span = match slot.get("validDate") {
-                // A non-object `validDate` is skipped, the way the client's `takeIf { isJsonObject }`
-                // left it out of the firstNotNullOfOrNull scan; only a malformed object is refused.
-                Some(span) if span.is_object() => span,
-                _ => continue,
-            };
-            let start = span.get("start").and_then(serde_json::Value::as_str).unwrap_or("");
-            let end = span.get("end").and_then(serde_json::Value::as_str).unwrap_or("");
-            let (start_day, end_day) = match (date_string_to_day(start), date_string_to_day(end)) {
-                (Some(s), Some(e)) => (s, e),
-                _ => return Err("validDate is not {\"start\":\"YYYY-MM-DD\",\"end\":\"YYYY-MM-DD\"}".to_string()),
-            };
-            rule.season = Some(Season { start_day, end_day });
-            break;
-        }
+    // The season off the head of `semesterWindows` (newest first), strict: a malformed date
+    // string is refused, the way the client's `LocalDate.parse` would have thrown on it.
+    if let Some(span) = policy
+        .and_then(|policy| policy.get("semesterWindows"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|windows| windows.first())
+    {
+        let pair = span.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+            "semesterWindows[0] is not [\"YYYY-MM-DD\",\"YYYY-MM-DD\"]".to_string()
+        })?;
+        let start = pair.first().and_then(serde_json::Value::as_str).unwrap_or("");
+        let end = pair.get(1).and_then(serde_json::Value::as_str).unwrap_or("");
+        let (start_day, end_day) = match (date_string_to_day(start), date_string_to_day(end)) {
+            (Some(s), Some(e)) => (s, e),
+            _ => return Err("semesterWindows[0] is not [\"YYYY-MM-DD\",\"YYYY-MM-DD\"]".to_string()),
+        };
+        rule.season = Some(Season { start_day, end_day });
     }
     Ok(rule)
+}
+
+/// One `timeWindows` span, positional `["HH:mm:ss","HH:mm:ss"]`, as seconds-of-day; both edges
+/// kept.
+fn clock_pair(pair: &[serde_json::Value]) -> Option<(i64, i64)> {
+    let seconds = |value: &serde_json::Value| -> Option<i64> {
+        let text = value.as_str()?;
+        let mut parts = text.splitn(3, ':');
+        let hour: i64 = parts.next()?.parse().ok()?;
+        let minute: i64 = parts.next()?.parse().ok()?;
+        let second: i64 = parts.next()?.parse().ok()?;
+        if parts.next().is_some() || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 {
+            return None;
+        }
+        Some(hour * 3600 + minute * 60 + second)
+    };
+    Some((seconds(pair.first()?)?, seconds(pair.get(1)?)?))
 }
 
 /// Does the run's start fall inside one `validTime` window? `None` when the rule carries no
@@ -284,10 +287,10 @@ mod tests {
     }
 
     fn mod_text() -> String {
-        r#"{"policy":[
-            {"minDistance":1000,"dayGoal":5000.0},
-            {"minDistance":1500,"dayGoal":8000.0}
-        ]}"#
+        r#"{"policy":{
+            "paceBand":[2.17,10.0],"cadenceBand":[60,300],
+            "distanceBandBySex":[[1000,5000.0],[1500,8000.0]]
+        }}"#
         .to_string()
     }
 
@@ -344,10 +347,11 @@ mod tests {
 
     #[test]
     fn the_window_read_mirrors_covers_start() {
-        let text = r#"{"policy":[
-            {"minDistance":1000,"dayGoal":5000.0,
-             "validTime":[{"start":"06:00:00","end":"21:00:00"}]}
-        ]}"#;
+        let text = r#"{"policy":{
+            "paceBand":[2.17,10.0],"cadenceBand":[60,300],
+            "distanceBandBySex":[[1000,5000.0],[1500,8000.0]],
+            "timeWindows":[["06:00:00","21:00:00"]]
+        }}"#;
         let band = rule(text, 1);
         assert_eq!(band.valid_time, vec![(21600, 75600)]);
         assert_eq!(covers_start(&band, at("05:59:59"), OFFSET_SECONDS), Some(false));
@@ -365,7 +369,7 @@ mod tests {
 
     #[test]
     fn a_malformed_window_is_refused_not_swallowed() {
-        let text = r#"{"policy":[{"validTime":[{"start":"6am","end":"21:00:00"}]}]}"#;
+        let text = r#"{"policy":{"timeWindows":[["6am","21:00:00"]]}}"#;
         assert!(rule_from_mod_text(text, 1).is_err());
     }
 
@@ -373,10 +377,11 @@ mod tests {
     /// `2026-12-27`, both edges inclusive.
     #[test]
     fn the_season_read_mirrors_covers_season() {
-        let text = r#"{"policy":[
-            {"minDistance":1000},
-            {"validDate":{"start":"2026-09-15","end":"2026-12-27"}}
-        ]}"#;
+        let text = r#"{"policy":{
+            "paceBand":[2.17,10.0],"cadenceBand":[60,300],
+            "distanceBandBySex":[[1000,5000.0],[1500,8000.0]],
+            "semesterWindows":[["2026-09-15","2026-12-27"]]
+        }}"#;
         let band = rule(text, 1);
         let season = band.season.expect("the fixture carries a season");
         assert_eq!(season, Season { start_day: days_from_civil(2026, 9, 15), end_day: days_from_civil(2026, 12, 27) });
@@ -397,12 +402,12 @@ mod tests {
         for bad in [
             "2026-9-15", "2026-09-1x", "20260915", "2026/09/15", "2026-02-30", "2026-13-01", "2026-00-10",
         ] {
-            let text = format!(r#"{{"policy":[{{"validDate":{{"start":"{bad}","end":"2026-12-27"}}}}]}}"#);
+            let text = format!(r#"{{"policy":{{"semesterWindows":[["{bad}","2026-12-27"]]}}}}"#);
             assert!(rule_from_mod_text(&text, 1).is_err(), "{bad} should be refused");
         }
-        // A non-object validDate is skipped, the way the client's `takeIf { isJsonObject }` did;
-        // the season stays absent rather than erroring.
-        let text = r#"{"policy":[{"validDate":"2026-09-15"},{"minDistance":1}]}"#;
-        assert!(rule_from_mod_text(text, 1).unwrap().season.is_none());
+        // A non-string edge is refused the same way — the season stays an error, not a
+        // silent skip, because the head span is the only one the mod carries.
+        let text = r#"{"policy":{"semesterWindows":[["2026-09-15",3]]}}"#;
+        assert!(rule_from_mod_text(text, 1).is_err());
     }
 }

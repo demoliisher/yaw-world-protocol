@@ -185,39 +185,46 @@ fn parse_manifest_refs(manifest: &str, hash: &str) -> Result<Vec<String>, String
 
 // ---- the parsed attributes ---------------------------------------------------------------------
 
-/// The per-sex rule values the record page judges a preview against, read out of the mod's
-/// `policy[sex]` (a two-element array indexed by the server's sex value).
+/// The per-sex rule values the record page judges a preview against, expanded from the mod's
+/// folded `policy` object (the consumer-shaped one object the mods repository publishes —
+/// `paceBand` / `cadenceBand` / `distanceBandBySex` / …; the shape and the source-field mapping
+/// are pinned by that repository's README).
 ///
 /// Units are the rule's own: `speed_top` / `speed_bottom` are **min/km** floats (`speed_top` the
-/// fastest allowed), `step_top` / `step_bottom` are **steps per minute** (no conversion applies —
-/// core's segment judgement divides summed 10-second rows by elapsed minutes). A field the rule
-/// does not carry reads `0`, which the callers treat as "no threshold to fail on".
+/// fastest allowed, `paceBand[0]`), `step_top` / `step_bottom` are **steps per minute**
+/// (`cadenceBand[1]` / `cadenceBand[0]`). A band the mod does not carry reads `0`, which the
+/// callers treat as "no threshold to fail on".
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RuleBand {
+    /// `paceBand[0]`, min/km: the fastest allowed pace.
     pub speed_top: f64,
+    /// `paceBand[1]`, min/km: the slowest pace that still scores.
     pub speed_bottom: f64,
+    /// `cadenceBand[1]`, steps per minute: the ceiling.
     pub step_top: i32,
+    /// `cadenceBand[0]`, steps per minute: the floor.
     pub step_bottom: f64,
-    /// `minRunTime`, seconds: the shortest scored run.
+    /// `minRunSeconds`, seconds: the shortest scored run.
     pub min_run_time: i32,
-    /// `dayGoal`, metres: the daily scored-run cap.
+    /// `distanceBandBySex[sex][1]`, metres: the daily scored-run cap.
     pub day_goal: f64,
-    /// The scored-run window's first day through its deadline (`validDate`), verbatim
-    /// `{"start","end"}` date strings in the `validTime` shape. `None` when the mod predates
-    /// the field. The deadline is the semester `endDate`'s calendar day — the server's
-    /// 23:59:59 truncation is a storage detail, not part of the value.
+    /// The scored-run season's first span through its deadline (`semesterWindows[0]`, the
+    /// **newest** window — consumers read the head, older entries stay as history). `None` when
+    /// the mod carries no semester window yet. The deadline is the semester `endDate`'s calendar
+    /// day — the server's 23:59:59 truncation is a storage detail, not part of the value.
     pub valid_date: Option<ValidDateSpan>,
 }
 
-/// One `validTime` window as the rule sends it: `{"start":"06:00:00","end":"21:00:00"}`.
+/// One `validTime` window as the mod carries it: `["06:00:00","21:00:00"]`, a two-element
+/// ascending pair of clock strings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidTimeSpan {
     pub start: String,
     pub end: String,
 }
 
-/// The scored-run season window (`validDate`): same `{"start","end"}` shape as a
+/// The scored-run season window (`semesterWindows[0]`): same `{"start","end"}` shape as a
 /// [`ValidTimeSpan`], but date strings (`"2026-09-15"`) instead of clock times.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidDateSpan {
@@ -244,8 +251,9 @@ pub struct SchoolModDoc {
     /// The mod's `meta.school` — the campus label, and the string the file hash was
     /// computed over.
     pub school: String,
-    /// Both sexes' bands, in the mod's own units, **indexed by the server's `sex` value**:
-    /// index 0 is sex 0 (female), index 1 is sex 1 (male).
+    /// Both sexes' bands, expanded from the mod's folded `policy` object into the mod's own
+    /// units, **indexed by the server's `sex` value**: index 0 is sex 0 (female), index 1 is
+    /// sex 1 (male) — the same index `distanceBandBySex` uses.
     pub policy: [RuleBand; 2],
     /// The `validTime` spans, verbatim `{"start","end"}` pairs, in document order. The
     /// submission chain resolves them onto a concrete Beijing day (`ValidWindow::of_day`).
@@ -283,32 +291,31 @@ pub fn parse_mod(text: &str) -> Result<SchoolModDoc, String> {
 
     let policy = obj
         .get("policy")
-        .and_then(serde_json::Value::as_array)
+        .and_then(serde_json::Value::as_object)
         .ok_or("mod is missing policy")?;
-    if policy.len() != 2 {
-        return Err(format!("mod policy must have two elements (index = the server's sex value), got {}", policy.len()));
-    }
-    // Both slots carry the same campus-level fields (`validTime` among them, a per-campus
-    // config, not per-sex), so either element is a valid read.
-    let parsed: Vec<RuleBand> = policy
-        .iter()
-        .enumerate()
-        .map(|(sex, value)| rule_band(Some(value), sex))
-        .collect::<Result<_, _>>()?;
+    let parsed = [rule_band(policy, 0)?, rule_band(policy, 1)?];
     let valid_time: Vec<ValidTimeSpan> = policy
-        .first()
-        .and_then(|r| r.get("validTime"))
+        .get("timeWindows")
         .and_then(serde_json::Value::as_array)
         .map(|spans| {
             spans
                 .iter()
-                .filter_map(|span| {
-                    let start = span.get("start")?.as_str()?.to_string();
-                    let end = span.get("end")?.as_str()?.to_string();
-                    Some(ValidTimeSpan { start, end })
+                .enumerate()
+                .map(|(index, span)| {
+                    let pair = span.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+                        format!("timeWindows[{index}] is not [\"HH:mm:ss\", \"HH:mm:ss\"]")
+                    })?;
+                    let start = pair[0].as_str().ok_or_else(|| {
+                        format!("timeWindows[{index}].start is not a clock string")
+                    })?;
+                    let end = pair[1].as_str().ok_or_else(|| {
+                        format!("timeWindows[{index}].end is not a clock string")
+                    })?;
+                    Ok::<_, String>(ValidTimeSpan { start: start.to_string(), end: end.to_string() })
                 })
-                .collect()
+                .collect::<Result<_, _>>()
         })
+        .transpose()?
         .unwrap_or_default();
 
     let fence = obj
@@ -363,30 +370,58 @@ pub fn parse_mod(text: &str) -> Result<SchoolModDoc, String> {
     })
 }
 
-/// One sex's band out of its rule object; a missing object is an error, a missing field is 0.
-fn rule_band(value: Option<&serde_json::Value>, sex: usize) -> Result<RuleBand, String> {
-    let obj = value
-        .and_then(serde_json::Value::as_object)
-        .ok_or_else(|| format!("mod is missing policy[{sex}]"))?;
+/// One sex's band out of the folded policy object. The campus-level bands read once; only the
+/// distance band indexes by sex. A band that is not a two-element pair is refused — the mods
+/// repository's validator pins the shape, so a stray value is a broken mod, not a lenient read.
+fn rule_band(policy: &serde_json::Map<String, serde_json::Value>, sex: usize) -> Result<RuleBand, String> {
+    let band = |key: &str| -> Result<(f64, f64), String> {
+        let pair = policy
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| format!("policy is missing {key} (a two-element band)"))?;
+        let low = pair[0].as_f64().ok_or_else(|| format!("{key}[0] is not a number"))?;
+        let high = pair[1].as_f64().ok_or_else(|| format!("{key}[1] is not a number"))?;
+        Ok((low, high))
+    };
+    let pace = band("paceBand")?;
+    let cadence = band("cadenceBand")?;
+    let distances = policy
+        .get("distanceBandBySex")
+        .and_then(serde_json::Value::as_array)
+        .filter(|a| a.len() == 2)
+        .ok_or("policy is missing distanceBandBySex (two per-sex bands)")?;
+    let slot = distances
+        .get(sex)
+        .and_then(serde_json::Value::as_array)
+        .filter(|a| a.len() == 2)
+        .ok_or_else(|| format!("distanceBandBySex[{sex}] is not a two-element band"))?;
+    if slot[0].as_f64().is_none() {
+        return Err("distanceBandBySex[sex][0] is not a number".to_string());
+    }
+    let day_goal = slot[1].as_f64().ok_or_else(|| "distanceBandBySex[sex][1] is not a number")?;
+    let min_run_time = policy
+        .get("minRunSeconds")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0) as i32;
+    let season = policy.get("semesterWindows").and_then(serde_json::Value::as_array).and_then(|windows| {
+        // Newest first: the consumer reads the head span. A window that is not a pair of date
+        // strings is refused — the validator pins the shape.
+        windows.first().and_then(|span| span.as_array()).filter(|a| a.len() == 2).map(|pair| {
+            let start = pair[0].as_str().ok_or_else(|| "semesterWindows[0][0] is not a date string")?;
+            let end = pair[1].as_str().ok_or_else(|| "semesterWindows[0][1] is not a date string")?;
+            Ok::<_, String>(ValidDateSpan { start: start.to_string(), end: end.to_string() })
+        })
+    }).transpose()?;
     Ok(RuleBand {
-        speed_top: field_f64(obj, "speedTop"),
-        speed_bottom: field_f64(obj, "speedBottom"),
-        step_top: field_f64(obj, "stepTop") as i32,
-        step_bottom: field_f64(obj, "stepBottom"),
-        min_run_time: field_f64(obj, "minRunTime") as i32,
-        day_goal: field_f64(obj, "dayGoal"),
-        valid_date: obj.get("validDate").and_then(|v| {
-            let span = v.as_object()?;
-            Some(ValidDateSpan {
-                start: span.get("start")?.as_str()?.to_string(),
-                end: span.get("end")?.as_str()?.to_string(),
-            })
-        }),
+        speed_top: pace.0,
+        speed_bottom: pace.1,
+        step_top: cadence.1 as i32,
+        step_bottom: cadence.0,
+        min_run_time,
+        day_goal,
+        valid_date: season,
     })
-}
-
-fn field_f64(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> f64 {
-    obj.get(key).and_then(serde_json::Value::as_f64).unwrap_or(0.0)
 }
 
 #[cfg(test)]
@@ -421,14 +456,14 @@ mod tests {
     fn mod_text() -> String {
         serde_json::json!({
             "meta": {"school": "Test University Main Campus", "updatedAt": "2026-12-04"},
-            "policy": [
-                {"dayGoal": 5000.0, "minDistance": 1000,
-                 "validTime": [{"start": "06:00:00", "end": "21:00:00"}]},
-                {"dayGoal": 8000.0, "minDistance": 1500, "speedTop": 2.17,
-                 "speedBottom": 10.0, "stepTop": 300, "stepBottom": 60,
-                 "minRunTime": 360, "validTime": [{"start": "06:00:00", "end": "21:00:00"}],
-                 "validDate": {"start": "2026-09-15", "end": "2026-12-27"}}
-            ],
+            "policy": {
+                "paceBand": [2.17, 10.0],
+                "cadenceBand": [60, 300],
+                "distanceBandBySex": [[1000, 5000.0], [1500, 8000.0]],
+                "minRunSeconds": 360,
+                "timeWindows": [["06:00:00", "21:00:00"]],
+                "semesterWindows": [["2026-09-15", "2026-12-27"]]
+            },
             "fence": {"points": [[22.4, 113.4], [22.5, 113.4], [22.5, 113.5]]},
             "roads": {"type": "FeatureCollection", "features": []}
         })
@@ -502,10 +537,10 @@ mod tests {
         let text = serde_json::json!({
             "meta": {"school": "Test University Main Campus",
                      "address": "中山市"},
-            "policy": [
-                {"dayGoal": 5000.0, "validTime": [{"start": "06:00:00", "end": "21:00:00"}]},
-                {"dayGoal": 8000.0}
-            ],
+            "policy": {
+                "paceBand": [2.17, 10.0], "cadenceBand": [60, 300],
+                "distanceBandBySex": [[1000, 5000.0], [1500, 8000.0]]
+            },
             "fence": {"points": [[22.4, 113.4], [22.5, 113.4], [22.5, 113.5]]},
             "roads": {"type": "FeatureCollection", "features": []}
         })
@@ -522,10 +557,10 @@ mod tests {
         let text = serde_json::json!({
             "meta": {"school": "Test University Main Campus",
                      "address": {"province": "广东省", "city": "中山市", "district": ""}},
-            "policy": [
-                {"dayGoal": 5000.0, "validTime": [{"start": "06:00:00", "end": "21:00:00"}]},
-                {"dayGoal": 8000.0}
-            ],
+            "policy": {
+                "paceBand": [2.17, 10.0], "cadenceBand": [60, 300],
+                "distanceBandBySex": [[1000, 5000.0], [1500, 8000.0]]
+            },
             "fence": {"points": [[22.4, 113.4], [22.5, 113.4], [22.5, 113.5]]},
             "roads": {"type": "FeatureCollection", "features": []}
         })
@@ -602,20 +637,23 @@ mod tests {
     fn a_parse_reads_both_genders_the_window_and_the_fence() {
         let doc = parse_mod(&mod_text()).expect("parses");
         assert_eq!(doc.school, "Test University Main Campus");
+        // Campus-level bands expand to both sexes alike.
         assert_eq!(doc.policy[1].speed_top, 2.17);
         assert_eq!(doc.policy[1].step_top, 300);
         assert_eq!(doc.policy[1].min_run_time, 360);
+        // The distance band indexes by sex.
         assert_eq!(doc.policy[1].day_goal, 8000.0);
-        // A field the sex's own rule does not carry reads 0, not the other sex's value.
-        assert_eq!(doc.policy[0].speed_top, 0.0);
         assert_eq!(doc.policy[0].day_goal, 5000.0);
-        // The semester window rides per-sex (both slots carry the same campus-level dates);
-        // a sex without it reads None, not the other sex's value.
+        assert_eq!(doc.policy[0].speed_top, 2.17);
+        // The semester window rides the head of `semesterWindows` to both sexes alike.
         assert_eq!(
             doc.policy[1].valid_date,
             Some(ValidDateSpan { start: "2026-09-15".into(), end: "2026-12-27".into() })
         );
-        assert_eq!(doc.policy[0].valid_date, None);
+        assert_eq!(
+            doc.policy[0].valid_date,
+            Some(ValidDateSpan { start: "2026-09-15".into(), end: "2026-12-27".into() })
+        );
         assert_eq!(doc.valid_time.len(), 1);
         assert_eq!(doc.valid_time[0].start, "06:00:00");
         assert_eq!(doc.valid_time[0].end, "21:00:00");
@@ -631,14 +669,25 @@ mod tests {
         for (text, section) in [
             (r#"{"meta":{}}"#, "meta.school"),
             (r#"{"meta":{"school":"x"}}"#, "policy"),
-            (r#"{"meta":{"school":"x"},"policy":{}}"#, "missing policy"),
-            (r#"{"meta":{"school":"x"},"policy":[{"dayGoal":0}]}"#, "two elements"),
-            (r#"{"meta":{"school":"x"},"policy":[{"dayGoal":1},{"dayGoal":1}]}"#, "fence"),
+            (r#"{"meta":{"school":"x"},"policy":[]}"#, "missing policy"),
+            (r#"{"meta":{"school":"x"},"policy":{}}"#, "paceBand"),
+            (r#"{"meta":{"school":"x"},"policy":{"paceBand":[2.17,10.0]}}"#, "cadenceBand"),
             (
-                r#"{"meta":{"school":"x"},"policy":[{"dayGoal":1},{"dayGoal":1}],"fence":{"points":[[1,1],[2,2]]}}"#,
+                r#"{"meta":{"school":"x"},"policy":{"paceBand":[2.17,10.0],"cadenceBand":[60,300],"distanceBandBySex":[[1000,5000.0]]}}"#,
+                "two per-sex bands",
+            ),
+            (
+                r#"{"meta":{"school":"x"},"policy":{"paceBand":[2.17,10.0],"cadenceBand":[60,300],"distanceBandBySex":[[1000,5000.0],[1500,8000.0]]}}"#,
+                "fence",
+            ),
+            (
+                r#"{"meta":{"school":"x"},"policy":{"paceBand":[2.17,10.0],"cadenceBand":[60,300],"distanceBandBySex":[[1000,5000.0],[1500,8000.0]]},"fence":{"points":[[1,1],[2,2]]}}"#,
                 "3 vertices",
             ),
-            (r#"{"meta":{"school":"x"},"policy":[{"dayGoal":1},{"dayGoal":1}],"fence":{"points":[[1,1],[2,2],[3,3]]}}"#, "roads"),
+            (
+                r#"{"meta":{"school":"x"},"policy":{"paceBand":[2.17,10.0],"cadenceBand":[60,300],"distanceBandBySex":[[1000,5000.0],[1500,8000.0]]},"fence":{"points":[[1,1],[2,2],[3,3]]}}"#,
+                "roads",
+            ),
             (r#"{"meta":{"school":""}}"#, "meta.school"),
             ("not json", "not valid JSON"),
         ] {
@@ -648,12 +697,12 @@ mod tests {
     }
 
     #[test]
-    fn rules_without_a_valid_time_parse_to_an_empty_window_list() {
+    fn rules_without_windows_or_a_season_parse_to_empty_and_none() {
         let mut root: serde_json::Value = serde_json::from_str(&mod_text()).unwrap();
-        for slot in root["policy"].as_array_mut().unwrap() {
-            slot.as_object_mut().unwrap().remove("validTime");
-        }
+        root["policy"].as_object_mut().unwrap().remove("timeWindows");
+        root["policy"].as_object_mut().unwrap().remove("semesterWindows");
         let doc = parse_mod(&root.to_string()).expect("parses");
         assert!(doc.valid_time.is_empty(), "no window is a fact, not an error");
+        assert_eq!(doc.policy[1].valid_date, None);
     }
 }

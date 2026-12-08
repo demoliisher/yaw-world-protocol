@@ -174,7 +174,7 @@ fn history_row_value(fields: &HistoryRowFields, credited_value: i64) -> Value {
 ///
 /// Request: `{"records":[<RunHistoryBean>…],"mod":<school mod 原文>,"sex":<0|1>,
 /// "zoneOffsetSeconds":<UTC 偏移秒>}`; a blank or unparsable mod truncates nothing (only
-/// `complete` can invalidate), a malformed `validTime` span is the door's error.
+/// `complete` can invalidate), a malformed `timeWindows` span is the door's error.
 pub fn history_form(input: &str) -> String {
     let request = match serde_json::from_str::<Value>(input) {
         Ok(value) => value,
@@ -452,7 +452,7 @@ mod tests {
                 {"uuid": null, "rrid": 3, "startTime": 1_760_100_000, "totalDis": 8720, "validDis": 8720, "totalTime": 900, "complete": false},
                 {"rrid": 4},
             ],
-            "mod": r#"{"policy":[{"minDistance":1500,"dayGoal":8000.0}]}"#,
+            "mod": r#"{"policy":{"distanceBandBySex":[[1000,5000.0],[1500,8000.0]]}}"#,
             "sex": 1, "zoneOffsetSeconds": 28800,
         });
         let answer: Value = serde_json::from_str(&history_form(&request.to_string())).unwrap();
@@ -468,11 +468,11 @@ mod tests {
         assert_eq!(answer["creditedTotal"], 11_860i64);
         // A malformed window span is the door's error, the strict reading.
         let bad = json!({
-            "records": [], "mod": r#"{"policy":[{"validTime":[{"start":"6am","end":"21:00:00"}]}]}"#,
+            "records": [], "mod": r#"{"policy":{"timeWindows":[["6am","21:00:00"]]}}"#,
             "sex": 1, "zoneOffsetSeconds": 28800,
         });
         let answer: Value = serde_json::from_str(&history_form(&bad.to_string())).unwrap();
-        assert!(answer["error"].as_str().unwrap().contains("validTime"));
+        assert!(answer["error"].as_str().unwrap().contains("timeWindows"));
     }
 
     #[test]
@@ -486,7 +486,7 @@ mod tests {
                 {"uuid": "late", "rrid": 2, "startTime": 1_760_007_200, "totalDis": 5099, "validDis": 5099, "totalTime": 1800, "complete": true},
                 {"uuid": "early", "rrid": 3, "startTime": 1_760_000_000, "totalDis": 6760, "validDis": 6760, "totalTime": 1800, "complete": true},
             ],
-            "mod": r#"{"policy":[{"minDistance":1500,"dayGoal":8000.0},{"minDistance":1500,"dayGoal":8000.0}]}"#,
+            "mod": r#"{"policy":{"distanceBandBySex":[[1500,8000.0],[1500,8000.0]]}}"#,
             "sex": 1, "zoneOffsetSeconds": 28800,
         });
         let answer: Value = serde_json::from_str(&history_form(&request.to_string())).unwrap();
@@ -533,7 +533,7 @@ mod tests {
                 {"startTime": 1_760_090_000, "complete": false},
                 {"startTime": 1_760_050_000, "complete": true},
             ],
-            "mod": r#"{"policy":[{"validTime":[{"start":"06:00:00","end":"21:00:00"}]}]}"#,
+            "mod": r#"{"policy":{"timeWindows":[["06:00:00","21:00:00"]]}}"#,
             "sex": 1, "zoneOffsetSeconds": 28800,
             "nowMillis": 1_760_000_000_000i64,
         });
