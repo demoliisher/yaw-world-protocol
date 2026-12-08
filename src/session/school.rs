@@ -263,8 +263,10 @@ pub struct SchoolModDoc {
     /// `meta.updatedAt` when the mod carries one.
     pub updated_at: Option<String>,
     /// `meta.address` when the mod carries one — the campus's administrative segments. Older
-    /// mods predate the field and answer [`None`], which the upload writes as the official
-    /// empty-geocode failure state.
+    /// mods predate the field: it is **omitted from the answer** (not serialized as `null`), so a
+    /// Gson caller that reads it as an object cannot trip over a `JsonNull`. The upload then
+    /// writes the official empty-geocode failure state.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub address: Option<ModAddress>,
 }
 
@@ -521,6 +523,10 @@ mod tests {
         // The old mods predate the field; the upload writes the official empty-geocode state.
         let doc = parse_mod(&mod_text()).expect("parse");
         assert_eq!(doc.address, None);
+        // And the answer omits the key entirely, not `"address": null` — a Gson caller reading
+        // the doc as an object would otherwise throw on the JsonNull (seen on device 2026-12).
+        let json = serde_json::to_string(&doc).unwrap();
+        assert!(!json.contains("address"), "{json}");
     }
 
     #[test]
