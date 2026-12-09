@@ -498,6 +498,16 @@ pub fn five_point_json(input: &str) -> String {
         &uuid,
     );
     let mut out = result.to_value();
+    // A success answer must not carry `error`/`message`: the door contract is
+    // `{"error":..}` on failure only, and a Kotlin caller throws on any non-blank `error`.
+    // `to_value()` copies the envelope's `error:"10000"` verbatim, so strip the pair when the
+    // call is one of the success codes.
+    if result.error == "0" || result.error == "10000" {
+        if let Some(fields) = out.as_object_mut() {
+            fields.remove("error");
+            fields.remove("message");
+        }
+    }
     let points = result
         .data_json
         .as_deref()
@@ -555,6 +565,13 @@ pub fn run_policy_json(input: &str) -> String {
         Err(cause) => return err(&cause),
     };
     let mut out = result.to_value();
+    // 同 `five_point_json`：成功应答不带 `error`/`message`（门契约是失败才回 error）。
+    if result.error == "0" || result.error == "10000" {
+        if let Some(fields) = out.as_object_mut() {
+            fields.remove("error");
+            fields.remove("message");
+        }
+    }
     out.as_object_mut().unwrap().insert("policy".into(), table.to_value());
     out.to_string()
 }
