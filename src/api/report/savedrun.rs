@@ -23,6 +23,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::series::{windows_of_pairs, SpeedRow, StepsRow};
+
 /// Epoch millis per day, bound on the sanity check in the legacy stop fallback.
 const ONE_DAY_MILLIS: i64 = 24 * 60 * 60 * 1000;
 
@@ -166,7 +168,7 @@ pub struct StoredRun {
     #[serde(default)]
     pub steps_per_ten_sec: Vec<StoredTenSecStep>,
     #[serde(default)]
-    pub speeds_per_ten_sec: Vec<StoredTenSecSpeed>,
+    pub speed_per_ten_sec: Vec<StoredTenSecSpeed>,
     #[serde(default)]
     pub five_points: Vec<StoredFivePoint>,
     #[serde(default)]
@@ -433,6 +435,30 @@ pub fn saved_run_input(
     });
     // `openTimeInterval` 按官方口径由 `timeInterval >= 10` 直接判定（`SportRecord.java:263-265`），
     // 规则没给就是 0 ⇒ false。
+    // The two stored columns fold into the packet's `windows` (the projection
+    // `CoreRunPacket.windowsOf` performed before the door refactor): the packet layer reads the
+    // 10-second windows, not the columns — a run without windows would drop its
+    // `step_freq_json`/`speed_json` rows, settle zero-step segments and sign `calorie=0`.
+    // A self-contradicting column pair is a hard failure the caller reports, the same refusal the
+    // Kotlin projection made.
+    let windows = windows_of_pairs(
+        &run.steps_per_ten_sec.iter().map(|row| StepsRow {
+            begin_time: row.begin_time,
+            end_time: row.end_time,
+            flag: row.flag,
+            id: row.id as i32,
+            queue_num: row.queue_num as i32,
+            steps_num: row.steps_num as i32,
+        }).collect::<Vec<_>>(),
+        &run.speed_per_ten_sec.iter().map(|row| SpeedRow {
+            begin_time: row.begin_time,
+            distance: row.distance,
+            end_time: row.end_time,
+            flag: row.flag,
+            id: row.id as i32,
+            queue_num: row.queue_num as i32,
+        }).collect::<Vec<_>>(),
+    ).map_err(|cause| format!("ten-second rows: {cause}"))?;
     let report_input = json!({
         "uuid": snapshot.uuid,
         "uid": context.uid,
@@ -462,10 +488,11 @@ pub fn saved_run_input(
             "beginTime": row.begin_time, "endTime": row.end_time, "flag": row.flag,
             "id": row.id, "queueNum": row.queue_num, "stepsNum": row.steps_num,
         })).collect::<Vec<_>>(),
-        "speedsPerTenSec": run.speeds_per_ten_sec.iter().map(|row| json!({
+        "speedPerTenSec": run.speed_per_ten_sec.iter().map(|row| json!({
             "beginTime": row.begin_time, "distance": row.distance, "endTime": row.end_time,
             "flag": row.flag, "id": row.id, "queueNum": row.queue_num,
         })).collect::<Vec<_>>(),
+        "windows": windows,
         "unqualifiedRate": snapshot.unqualified_rate,
         "openTimeInterval": snapshot.time_interval >= 10,
         "stepBottom": snapshot.step_bottom,
@@ -532,7 +559,7 @@ mod tests {
             "stepsPerTenSec": [
                 {"stepsNum": 18, "beginTime": stamp("13:30:00"), "endTime": stamp("13:30:10"), "flag": stamp("13:30:00"), "id": 0, "queueNum": 0},
             ],
-            "speedsPerTenSec": [
+            "speedPerTenSec": [
                 {"distance": 30.5, "beginTime": stamp("13:30:00"), "endTime": stamp("13:30:10"), "flag": stamp("13:30:00"), "id": 0, "queueNum": 0},
             ],
             "totalSteps": 18,
@@ -668,5 +695,40 @@ mod tests {
         let run_doc: StoredRun = serde_json::from_value(run).unwrap();
         let ctx: RunContext = serde_json::from_value(json!({})).unwrap();
         assert_eq!(saved_run_input(&run_doc, &ctx).unwrap_err(), "missing uuid");
+    }
+
+    /// The stored columns fold into the packet's `windows` (the projection the door refactor
+    /// dropped): one window per 10-second row pair, so the packet settles segments, writes both
+    /// envelope columns and sums calories from them. A run without windows would sign `calorie=0`
+    /// and ship an empty `step_freq_json`/`speed_json`.
+    #[test]
+    fn the_ten_second_columns_fold_into_windows() {
+        let answer = input(&run_doc(), &context());
+        let windows = answer["windows"].as_array().expect("windows present");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0]["stepsNum"], 18);
+        assert_eq!(windows[0]["distance"], 30.5);
+        assert_eq!(windows[0]["beginTime"], stamp("13:30:00"));
+        assert_eq!(windows[0]["endTime"], stamp("13:30:10"));
+        // The stored rows were never numbered (`id: 0`): the window omits the key and the packet
+        // layer numbers rows itself.
+        assert!(windows[0].get("id").is_none());
+        assert_eq!(windows[0]["flag"], stamp("13:30:00"));
+    }
+
+    /// A self-contradicting column pair (unequal lengths here) refuses the whole packet — the
+    /// same hard failure the deleted Kotlin projection made.
+    #[test]
+    fn a_self_contradicting_column_pair_refuses_the_packet() {
+        let mut run = run_doc();
+        let doc = run.as_object_mut().unwrap();
+        doc["speedPerTenSec"] = json!([]);
+        let run_value: StoredRun = serde_json::from_value(run).unwrap();
+        let ctx: RunContext = serde_json::from_value(context()).unwrap();
+        let error = saved_run_input(&run_value, &ctx).unwrap_err();
+        assert!(
+            error.starts_with("ten-second rows:"),
+            "unexpected refusal: {error}"
+        );
     }
 }
