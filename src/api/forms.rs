@@ -379,9 +379,11 @@ fn mod_season(request: &Value) -> Option<(i64, i64)> {
     Some((season.start_day, season.end_day))
 }
 
-/// 「跑了几次」从 records 自己数：条数即行数，有效次数另减开跑在 mod `validTime` 窗外的记录
-/// （`complete` 只审跑本身，窗外开跑服务端收了却不计里程）。`records` 缺省时返回 None，卡片
-/// 里程照常、次数回落到服务端字段。
+/// 「跑了几次」从 records 自己数：条数即行数，有效次数按历史页同一条无效判定另减——未
+/// `complete`、开跑在 mod `validTime` 窗外（`complete` 只审跑本身，窗外开跑服务端收了却不计
+/// 里程），或人工复查撤了成绩（`status != 0` / `appealStatus == 4`，2026-12-08 线上：月巡
+/// 撤成绩后 complete 仍 true，少扣它两个数就差 1）。`records` 缺省时返回 None，卡片里程照常、
+/// 次数回落到服务端字段。
 fn record_counts(records: Option<&Value>, request: &Value, _now_millis: i64) -> Option<(i64, i64)> {
     let rows = records?.as_array()?;
     let zone_offset = request.get("zoneOffsetSeconds").and_then(Value::as_i64).unwrap_or(0);
@@ -406,7 +408,7 @@ fn record_counts(records: Option<&Value>, request: &Value, _now_millis: i64) -> 
         } else {
             false
         };
-        if complete && !outside {
+        if complete && !outside && !official_review_invalid(obj) {
             valid += 1;
         }
     }
@@ -564,5 +566,26 @@ mod tests {
         assert_eq!(answer["summary"]["goalKm"], serde_json::Value::Null, "v41's goal is deliberately not read");
         assert!(answer["summary"]["semesterCount"].is_null(), "no records → the dead field's 0 also fails the >0 takeIf, null like Kotlin");
         assert!(answer["window"].is_null(), "no mod, no date bar");
+    }
+
+    #[test]
+    fn the_semester_cards_valid_count_drops_review_withdrawn_runs() {
+        // 2026-12-09 报告：账号两条人工复查无效（status=2/appealStatus=4，complete 仍 true），
+        // 卡片的跑步次数与有效次数只差 1——旧读法漏扣复查撤成绩的记录，与里程不同步。
+        let request = json!({
+            "homePageData": {"semesterInfoModel": {"sid": 9617}},
+            "summaryData": {"semesterValidDis": 51000, "semesterCount": 0, "semesterValidCount": 0},
+            "records": [
+                {"startTime": 1_760_000_000, "complete": true, "status": 2, "appealStatus": 4},
+                {"startTime": 1_760_100_000, "complete": true, "status": 0, "appealStatus": 4},
+                {"startTime": 1_760_200_000, "complete": true, "status": 0, "appealStatus": 0},
+                {"startTime": 1_760_300_000, "complete": true, "status": 0, "appealStatus": 0},
+            ],
+            "mod": "", "sex": 1, "zoneOffsetSeconds": 28800,
+            "nowMillis": 1_760_000_000_000i64,
+        });
+        let answer: Value = serde_json::from_str(&semester_card(&request.to_string())).unwrap();
+        assert_eq!(answer["summary"]["semesterCount"], 4);
+        assert_eq!(answer["summary"]["semesterValidCount"], 2, "the two review-flagged rows stay in the count but not the valid one");
     }
 }
