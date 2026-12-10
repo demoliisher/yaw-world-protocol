@@ -11,11 +11,13 @@
 //!
 //! ## Two keys, spelled out once
 //!
-//! The mod's file name hashes the school string **verbatim** (SHA-256, first seven hex chars, no
-//! normalization) — the mods repository's own rule. The client's run-area / road-overlay caches
-//! key on the *folded* digest ([`crate::data::school_key::digest_of`]). They are different keys
-//! for different stores and must not be confused; the only place the raw hash is computed is
-//! [`mod_hash`], and everything else derives from it.
+//! The mod's file name hashes the campus name **verbatim** (SHA-256, first seven hex chars, no
+//! normalization) — the mods repository's own rule. The name is the session's, never the file's:
+//! the mod document does not carry it, the file name's hash prefix is the only binding. The
+//! client's run-area / road-overlay caches key on the *folded* digest
+//! ([`crate::data::school_key::digest_of`]). They are different keys for different stores and
+//! must not be confused; the only place the raw hash is computed is [`mod_hash`], and everything
+//! else derives from it.
 //!
 //! ## No state in this module
 //!
@@ -41,9 +43,9 @@ const MODS_REPO: &str = "https://cdn.jsdelivr.net/gh/demoliisher/yaw-world-schoo
 /// The hash length the mods repository pins: seven lowercase hex characters.
 pub const HASH_CHARS: usize = 7;
 
-/// The mod's file hash: SHA-256 (lowercase hex) of the school string **verbatim** — no
-/// normalization — cut to [`HASH_CHARS`]. See the module docs for why this is not
-/// [`crate::data::school_key::digest_of`].
+/// The mod's file hash: SHA-256 (lowercase hex) of the campus name **verbatim** — the
+/// session's own spelling, no normalization — cut to [`HASH_CHARS`]. See the module docs for
+/// why this is not [`crate::data::school_key::digest_of`].
 pub fn mod_hash(school: &str) -> String {
     crate::crypto::sha256_hex(school.as_bytes()).chars().take(HASH_CHARS).collect()
 }
@@ -248,9 +250,6 @@ pub struct ValidDateSpan {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SchoolModDoc {
-    /// The mod's `meta.school` — the campus label, and the string the file hash was
-    /// computed over.
-    pub school: String,
     /// Both sexes' bands, expanded from the mod's folded `policy` object into the mod's own
     /// units, **indexed by the server's `sex` value**: index 0 is sex 0 (female), index 1 is
     /// sex 1 (male) — the same index `distanceBandBySex` uses.
@@ -278,16 +277,6 @@ pub fn parse_mod(text: &str) -> Result<SchoolModDoc, String> {
     let root: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("mod is not valid JSON: {e}"))?;
     let obj = root.as_object().ok_or("mod is not a JSON object")?;
-
-    let school = obj
-        .get("meta")
-        .and_then(|meta| meta.get("school"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
-    if school.is_empty() {
-        return Err("mod is missing meta.school".to_string());
-    }
 
     let policy = obj
         .get("policy")
@@ -360,7 +349,6 @@ pub fn parse_mod(text: &str) -> Result<SchoolModDoc, String> {
         .transpose()?;
 
     Ok(SchoolModDoc {
-        school: school.to_string(),
         policy: [parsed[0].clone(), parsed[1].clone()],
         valid_time,
         fence_points,
@@ -455,7 +443,7 @@ mod tests {
 
     fn mod_text() -> String {
         serde_json::json!({
-            "meta": {"school": "Test University Main Campus", "updatedAt": "2026-12-04"},
+            "meta": {"updatedAt": "2026-12-04"},
             "policy": {
                 "paceBand": [2.17, 10.0],
                 "cadenceBand": [60, 300],
@@ -507,9 +495,8 @@ mod tests {
         };
         let fetch = download_mod(&client, "Test University Main Campus", Duration::from_secs(45), None).expect("fetch");
         assert_eq!(fetch.r#ref, "olderref", "the last ref is the newest version");
-        assert!(fetch.text.contains("\"Test University Main Campus\""));
-        // Download reads for you: the parsed attributes ride the answer.
-        assert_eq!(fetch.doc.school, "Test University Main Campus");
+        // The campus name never rides the file; the parsed attributes do.
+        assert!(!fetch.text.contains("Test University Main Campus"));
         assert_eq!(fetch.doc.policy[1].speed_top, 2.17);
         let seen = client.seen.borrow().clone();
         assert_eq!(seen.len(), 2);
@@ -535,8 +522,7 @@ mod tests {
     #[test]
     fn meta_address_rides_the_doc_when_the_mod_carries_it() {
         let text = serde_json::json!({
-            "meta": {"school": "Test University Main Campus",
-                     "address": "中山市"},
+            "meta": {"address": "中山市"},
             "policy": {
                 "paceBand": [2.17, 10.0], "cadenceBand": [60, 300],
                 "distanceBandBySex": [[1000, 5000.0], [1500, 8000.0]]
@@ -555,8 +541,7 @@ mod tests {
         // The three-segment shape was the old contract; an author pasting it gets an error that
         // names the field and the expected shape, not a silent misread.
         let text = serde_json::json!({
-            "meta": {"school": "Test University Main Campus",
-                     "address": {"province": "广东省", "city": "中山市", "district": ""}},
+            "meta": {"address": {"province": "广东省", "city": "中山市", "district": ""}},
             "policy": {
                 "paceBand": [2.17, 10.0], "cadenceBand": [60, 300],
                 "distanceBandBySex": [[1000, 5000.0], [1500, 8000.0]]
@@ -625,18 +610,17 @@ mod tests {
         let hash = mod_hash("Test University Main Campus");
         let manifest = serde_json::json!({ hash.clone(): ["ref"] }).to_string();
         let client = MockClient {
-            answers: vec![Ok((200, manifest)), Ok((200, "{\"school\":\"\"}".to_string()))],
+            answers: vec![Ok((200, manifest)), Ok((200, "{\"meta\":{}}".to_string()))],
             seen: RefCell::new(Vec::new()),
         };
         let error =
             download_mod(&client, "Test University Main Campus", Duration::from_secs(45), None).unwrap_err();
-        assert!(matches!(error, ModError::Parse(cause) if cause.contains("school")));
+        assert!(matches!(error, ModError::Parse(cause) if cause.contains("policy")));
     }
 
     #[test]
     fn a_parse_reads_both_genders_the_window_and_the_fence() {
         let doc = parse_mod(&mod_text()).expect("parses");
-        assert_eq!(doc.school, "Test University Main Campus");
         // Campus-level bands expand to both sexes alike.
         assert_eq!(doc.policy[1].speed_top, 2.17);
         assert_eq!(doc.policy[1].step_top, 300);
@@ -667,28 +651,26 @@ mod tests {
     #[test]
     fn a_missing_section_names_itself() {
         for (text, section) in [
-            (r#"{"meta":{}}"#, "meta.school"),
-            (r#"{"meta":{"school":"x"}}"#, "policy"),
-            (r#"{"meta":{"school":"x"},"policy":[]}"#, "missing policy"),
-            (r#"{"meta":{"school":"x"},"policy":{}}"#, "paceBand"),
-            (r#"{"meta":{"school":"x"},"policy":{"paceBand":[2.17,10.0]}}"#, "cadenceBand"),
+            (r#"{"meta":{}}"#, "policy"),
+            (r#"{"meta":{},"policy":[]}"#, "missing policy"),
+            (r#"{"meta":{},"policy":{}}"#, "paceBand"),
+            (r#"{"meta":{},"policy":{"paceBand":[2.17,10.0]}}"#, "cadenceBand"),
             (
-                r#"{"meta":{"school":"x"},"policy":{"paceBand":[2.17,10.0],"cadenceBand":[60,300],"distanceBandBySex":[[1000,5000.0]]}}"#,
+                r#"{"meta":{},"policy":{"paceBand":[2.17,10.0],"cadenceBand":[60,300],"distanceBandBySex":[[1000,5000.0]]}}"#,
                 "two per-sex bands",
             ),
             (
-                r#"{"meta":{"school":"x"},"policy":{"paceBand":[2.17,10.0],"cadenceBand":[60,300],"distanceBandBySex":[[1000,5000.0],[1500,8000.0]]}}"#,
+                r#"{"meta":{},"policy":{"paceBand":[2.17,10.0],"cadenceBand":[60,300],"distanceBandBySex":[[1000,5000.0],[1500,8000.0]]}}"#,
                 "fence",
             ),
             (
-                r#"{"meta":{"school":"x"},"policy":{"paceBand":[2.17,10.0],"cadenceBand":[60,300],"distanceBandBySex":[[1000,5000.0],[1500,8000.0]]},"fence":{"points":[[1,1],[2,2]]}}"#,
+                r#"{"meta":{},"policy":{"paceBand":[2.17,10.0],"cadenceBand":[60,300],"distanceBandBySex":[[1000,5000.0],[1500,8000.0]]},"fence":{"points":[[1,1],[2,2]]}}"#,
                 "3 vertices",
             ),
             (
-                r#"{"meta":{"school":"x"},"policy":{"paceBand":[2.17,10.0],"cadenceBand":[60,300],"distanceBandBySex":[[1000,5000.0],[1500,8000.0]]},"fence":{"points":[[1,1],[2,2],[3,3]]}}"#,
+                r#"{"meta":{},"policy":{"paceBand":[2.17,10.0],"cadenceBand":[60,300],"distanceBandBySex":[[1000,5000.0],[1500,8000.0]]},"fence":{"points":[[1,1],[2,2],[3,3]]}}"#,
                 "roads",
             ),
-            (r#"{"meta":{"school":""}}"#, "meta.school"),
             ("not json", "not valid JSON"),
         ] {
             let error = parse_mod(text).unwrap_err();
