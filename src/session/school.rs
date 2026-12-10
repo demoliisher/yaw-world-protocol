@@ -34,11 +34,17 @@ use crate::http::HttpClient;
 use crate::source::{fetch_text, CDN_USER_AGENT};
 
 /// The mods manifest: `{"<hash7>": ["<ref1>", …]}`, the last ref serving the default version.
+///
+/// The domain is the jsDelivr **Cloudflare** variant on purpose: the default `cdn.jsdelivr.net`
+/// also routes mainland-China traffic to an edge provider whose `@main` cache
+/// `purge.jsdelivr.net` cannot clear, so a pushed manifest stays stale there for hours
+/// (seen 2026-12-10: clients read a days-old manifest). `testingcf` serves the same paths
+/// from the CF provider the purge does reach.
 pub const MANIFEST_URL: &str =
-    "https://cdn.jsdelivr.net/gh/demoliisher/yaw-world-school-modules@main/manifest.json";
+    "https://testingcf.jsdelivr.net/gh/demoliisher/yaw-world-school-modules@main/manifest.json";
 
 /// The mods repository the files live in; a file URL is built from a ref of it.
-const MODS_REPO: &str = "https://cdn.jsdelivr.net/gh/demoliisher/yaw-world-school-modules";
+const MODS_REPO: &str = "https://testingcf.jsdelivr.net/gh/demoliisher/yaw-world-school-modules";
 
 /// The hash length the mods repository pins: seven lowercase hex characters.
 pub const HASH_CHARS: usize = 7;
