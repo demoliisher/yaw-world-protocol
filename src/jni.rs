@@ -626,6 +626,18 @@ mod bridge {
         jstr(&mut env, &crate::ffi::geo_fences_json(&input))
     }
 
+    /// The whole submission chain for one draft — see `ffi::submit_chain_json`.
+    /// Java signature: String submitChain(String requestJson)
+    #[no_mangle]
+    pub extern "C" fn Java_gh_shizkmoon_yawworld_data_api_NativeSession_submitChain(
+        mut env: JNIEnv,
+        _class: JClass,
+        request: JString,
+    ) -> jstring {
+        let input = input_str(&mut env, &request);
+        jstr(&mut env, &crate::ffi::submit_chain_json(&input))
+    }
+
     // -----------------------------------------------------------------------------------------
     // NativeCore — the build stamp and the one piece of process-wide transport config. Deliberately
     // the smallest object: everything protocol-shaped lives in its own layer above.

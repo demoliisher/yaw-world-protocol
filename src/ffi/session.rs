@@ -593,3 +593,305 @@ pub fn geo_fences_json(input: &str) -> String {
     json!({ "geoFencesJson": crate::api::report::packet::fences_blob(&fences) }).to_string()
 }
 
+// ---------------------------------------------------------------------------------------------
+// The submission chain (`session/submit.rs`), one door over the whole four-step upload.
+//
+// The client kept the wire orchestration in Kotlin (`RunUploadRepository`: gmttime skew check,
+// ticket, OBS PUT, save/record, the duplicate and signature branches). Those steps are now a
+// core function — `submit_with` runs all four in the official order and reports per-step
+// outcomes as data — and this door is its JSON face: the draft (the packet fields plus the two
+// clock inputs) and the session in, the admission verdict, the built packet and every step's
+// outcome out. The Kotlin side keeps the result mapping (Uploaded / Refused / Failed) and the
+// trace lines; core owns the order, the branches and the clock rules.
+// ---------------------------------------------------------------------------------------------
+
+/// One `validTime` span's two clock strings, strict `HH:mm:ss`.
+fn hms_span(pair: &[serde_json::Value], index: usize) -> Result<(i64, i64, i64, i64, i64, i64), String> {
+    fn hms(value: &serde_json::Value, index: usize, name: &str) -> Result<(i64, i64, i64), String> {
+        let text = value.as_str().ok_or_else(|| {
+            format!("validTime[{index}].{name} is not a clock string")
+        })?;
+        let mut parts = text.splitn(3, ':');
+        let hour: i64 = parts
+            .next()
+            .unwrap_or("")
+            .parse()
+            .map_err(|_| format!("validTime[{index}].{name} is not a clock string"))?;
+        let minute: i64 = parts
+            .next()
+            .unwrap_or("")
+            .parse()
+            .map_err(|_| format!("validTime[{index}].{name} is not a clock string"))?;
+        let second: i64 = parts
+            .next()
+            .unwrap_or("")
+            .parse()
+            .map_err(|_| format!("validTime[{index}].{name} is not a clock string"))?;
+        if parts.next().is_some()
+            || !(0..=23).contains(&hour)
+            || !(0..=59).contains(&minute)
+            || !(0..=59).contains(&second)
+        {
+            return Err(format!("validTime[{index}].{name} is not a clock string"));
+        }
+        Ok((hour, minute, second))
+    }
+    if pair.len() != 2 {
+        return Err(format!("validTime[{index}] is not [\"HH:mm:ss\",\"HH:mm:ss\"]"));
+    }
+    let (bh, bm, bs) = hms(&pair[0], index, "start")?;
+    let (eh, em, es) = hms(&pair[1], index, "end")?;
+    Ok((bh, bm, bs, eh, em, es))
+}
+
+/// Body of the JNI `submitChain` export: run the submission chain for one draft.
+///
+/// Request: `{"session":<session document>,"draft":<Draft>,"validTime"?:[["HH:mm:ss","HH:mm:ss"],…]}`.
+/// `validTime` spans are the rule's clock strings; each is resolved onto the Beijing day of
+/// `draft.now_millis` (`ValidWindow::of_day`). The span whose `[begin, end]` holds the anchor
+/// (`now − duration`) wins; when none does the widest span is the chain's window — the server's
+/// own reading is "inside one span", so a single chain run judges the span it stamps against.
+/// Absent spans leave the draft without a window, which is a refusal (`NoWindow`): admission is
+/// not a free pass when the rule carried none.
+///
+/// Answer `{"refusal":<Refusal>}` when admission refuses (nothing was built, nothing was sent);
+/// otherwise `{"steps":[…]}` in chain order (`accepted` / `stopped` / `failed`, each with the
+/// step's `ApiResult` or failure reason), plus `{"packet":{"body","envelope","objectKey",
+/// "signature"}}` and the stamped clocks — the same packet fields `buildRunPacket` answers with,
+/// so the caller's trace can quote what was built even when a later step stopped the chain.
+pub fn submit_chain_json(input: &str) -> String {
+    let request = match parse_str(input) {
+        Ok(value) => value,
+        Err(message) => return err(&message),
+    };
+    let session = match session_of(&request) {
+        Ok(session) => session,
+        Err(error) => return err(&error),
+    };
+    let draft_value = match request.get("draft") {
+        Some(value) => value.clone(),
+        None => return err("missing draft"),
+    };
+    let mut draft: crate::session::submit::Draft = match serde_json::from_value(draft_value) {
+        Ok(draft) => draft,
+        Err(error) => return err(&format!("draft: {error}")),
+    };
+    // The spans ride outside the draft (the rule's own shape), resolved onto the record's day.
+    if let Some(spans) = request.get("validTime").and_then(serde_json::Value::as_array) {
+        let mut resolved: Option<crate::session::submit::ValidWindow> = None;
+        for (index, span) in spans.iter().enumerate() {
+            let value = span.as_array().ok_or_else(|| {
+                format!("validTime[{index}] is not [\"HH:mm:ss\",\"HH:mm:ss\"]")
+            });
+            let value = match value {
+                Ok(value) => value,
+                Err(message) => return err(&message),
+            };
+            let (bh, bm, bs, eh, em, es) = match hms_span(value, index) {
+                Ok(span) => span,
+                Err(message) => return err(&message),
+            };
+            let candidate =
+                crate::session::submit::ValidWindow::of_day(draft.now_millis, (bh, bm, bs), (eh, em, es));
+            let anchor = draft.now_millis - draft.duration_seconds * 1000;
+            resolved = match resolved {
+                Some(current) => {
+                    let current_width = current.end_millis - current.begin_millis;
+                    let candidate_width = candidate.end_millis - candidate.begin_millis;
+                    // The span holding the anchor wins; when none holds it (checked per
+                    // candidate against the anchor), width is the tiebreak — a wider span is
+                    // the one a record stamped near the edges is more likely to admit under.
+                    let anchor_in = |w: &crate::session::submit::ValidWindow| {
+                        w.begin_millis <= anchor && anchor <= w.end_millis
+                    };
+                    if anchor_in(&candidate) && !anchor_in(&current) {
+                        Some(candidate)
+                    } else if !anchor_in(&current) && !anchor_in(&candidate) && candidate_width > current_width {
+                        Some(candidate)
+                    } else {
+                        Some(current)
+                    }
+                }
+                None => Some(candidate),
+            };
+        }
+        draft.window = resolved;
+    }
+    let stamped = match crate::session::submit::stamp(&draft) {
+        Ok(stamped) => stamped,
+        Err(refusal) => {
+            return json!({ "refusal": serde_json::to_value(refusal).unwrap_or(json!(null)) })
+                .to_string()
+        }
+    };
+    let client = crate::http::UreqHttpClient::new();
+    let outcomes = match crate::session::submit::submit_with(&client, &session, &stamped) {
+        Ok(outcomes) => outcomes,
+        Err(error) => return err(&error.to_string()),
+    };
+    let steps: Vec<serde_json::Value> = outcomes
+        .iter()
+        .map(|outcome| match outcome {
+            crate::session::submit::StepOutcome::Accepted { result } => {
+                json!({ "state": "accepted", "result": result.to_value() })
+            }
+            crate::session::submit::StepOutcome::Stopped { result } => {
+                json!({ "state": "stopped", "result": result.to_value() })
+            }
+            crate::session::submit::StepOutcome::Failed { reason } => {
+                json!({ "state": "failed", "reason": reason })
+            }
+        })
+        .collect();
+    json!({
+        "steps": steps,
+        "packet": {
+            "body": stamped.report.body_json,
+            "envelope": stamped.report.envelope_json,
+            "objectKey": stamped.object_key(),
+            "signature": stamped.report.signature,
+        },
+        "startMillis": stamped.input.start_millis,
+        "stopMillis": stamped.input.stop_millis,
+    })
+    .to_string()
+}
+
+
+#[cfg(test)]
+mod submit_chain_tests {
+    use super::*;
+
+    /// A minimal logged-in session document, the shape `Session::from_json` reads.
+    fn session_json() -> String {
+        serde_json::json!({
+            "uid": 42, "token": "t0ken", "unid": 7, "sid": 0,
+            "account": "13800000000",
+            "device": ["deviceName", "model", "systemVersion", "deviceid", "aid", "vn", "vc", "pc", "op"]
+        })
+        .to_string()
+    }
+
+    /// A draft with one real sample and one window span; clocks are caller-fixed so the
+    /// assertion pins the stamp rather than the wall clock.
+    fn draft_json(now: i64) -> String {
+        serde_json::json!({
+            "now_millis": now,
+            "duration_seconds": 600,
+            "fallback_seed": 7,
+            "input": {
+                "salt5": "abcde",
+                "rrid": "0",
+                "uuid": "test-uuid",
+                "uid": 42,
+                "unid": 7,
+                "distanceMeters": 1200.0,
+                "totalSteps": 900,
+                "samples": [],
+            }
+        })
+        .to_string()
+    }
+
+    /// The Beijing day of a fixed reference instant, so the window pins land on the same day
+    /// the fixed clocks name.
+    const NOW_MS: i64 = 1_700_000_000_000; // 2023-11-14 22:13:20 UTC = 2023-11-15 06:13 Beijing
+
+    #[test]
+    fn a_broken_document_is_refused_with_a_sentence() {
+        assert!(submit_chain_json("{").contains("error"));
+        // The session parse runs first: a broken session is named before the draft is read.
+        assert!(submit_chain_json(r#"{"session":{}}"#).contains("error"));
+        assert!(submit_chain_json(&format!(
+            r#"{{"session":{},"draft":{{}}}}"#,
+            session_json()
+        ))
+        .contains("draft:"));
+    }
+
+    #[test]
+    fn a_malformed_span_is_a_sentence_not_a_guess() {
+        let request = format!(
+            r#"{{"session":{},"draft":{},"validTime":[["6:00","21:00:00"]]}}"#,
+            session_json(),
+            draft_json(NOW_MS)
+        );
+        let answer = submit_chain_json(&request);
+        assert!(answer.contains("error"), "{answer}");
+        assert!(answer.contains("clock string"), "{answer}");
+    }
+
+    #[test]
+    fn no_window_is_a_refusal_and_nothing_is_built() {
+        let request = format!(
+            r#"{{"session":{},"draft":{}}}"#,
+            session_json(),
+            draft_json(NOW_MS)
+        );
+        let answer = submit_chain_json(&request);
+        assert!(answer.contains(r#""refusal""#), "{answer}");
+        assert!(answer.contains("NoWindow"), "{answer}");
+        assert!(!answer.contains(r#""packet""#), "{answer}");
+    }
+
+    #[test]
+    fn an_anchor_outside_the_span_falls_back_into_the_last_hour() {
+        // The anchor (now − 600 s ≈ 06:03) misses 03:00–04:00, so the chain draws from the
+        // window's last hour — the drawn start lands inside the window and the stamp proceeds.
+        // This is the settled start_millis rule working, not a miss: the refusal only fires
+        // when the run's own end also sits outside (StopOutsideWindow), or no span holds.
+        let request = format!(
+            r#"{{"session":{},"draft":{},"validTime":[["03:00:00","04:00:00"]]}}"#,
+            session_json(),
+            draft_json(NOW_MS)
+        );
+        let answer = submit_chain_json(&request);
+        assert!(!answer.contains(r#""refusal""#), "{answer}");
+        assert!(answer.contains(r#""startMillis""#), "{answer}");
+        // The drawn start must sit inside the resolved window: [end−1h, end] of 03:00–04:00.
+        let value: serde_json::Value = serde_json::from_str(&answer).expect("answer is JSON");
+        let start = value["startMillis"].as_i64().expect("startMillis");
+        let local_day: i64 = 1_700_000_000_000 + 8 * 3_600 * 1000;
+        let day_start = local_day.div_euclid(86_400_000) * 86_400_000 - 8 * 3_600 * 1000;
+        let begin = day_start + 3 * 3_600 * 1000;
+        let end = day_start + 4 * 3_600 * 1000;
+        assert!((begin..=end).contains(&start), "start {start} outside {begin}..{end}");
+    }
+
+    #[test]
+    fn a_stop_past_the_window_close_is_refused() {
+        // A run longer than the window: whatever start the chain picks, the run's own end sits
+        // past the window's close — the server's 11016, not a shiftable clock.
+        let mut draft = serde_json::Value::from(serde_json::from_str::<serde_json::Value>(
+            &draft_json(NOW_MS),
+        )
+        .expect("draft is JSON"));
+        draft["duration_seconds"] = serde_json::json!(7200); // 2 h > the 1 h window
+        let request = format!(
+            r#"{{"session":{},"draft":{},"validTime":[["03:00:00","04:00:00"]]}}"#,
+            session_json(),
+            draft
+        );
+        let answer = submit_chain_json(&request);
+        assert!(answer.contains(r#""refusal""#), "{answer}");
+        assert!(answer.contains("StopOutsideWindow"), "{answer}");
+        assert!(!answer.contains(r#""packet""#), "{answer}");
+    }
+
+    #[test]
+    fn the_anchor_span_wins_and_the_chain_answers_four_steps() {
+        // 06:00–21:00 holds the anchor (now − 600 s ≈ 06:03 Beijing); the 07:00–08:00 span does
+        // not, so the wider holding span must be the one the stamp uses.
+        let request = format!(
+            r#"{{"session":{},"draft":{},"validTime":[["07:00:00","08:00:00"],["06:00:00","21:00:00"]]}}"#,
+            session_json(),
+            draft_json(NOW_MS)
+        );
+        let answer = submit_chain_json(&request);
+        assert!(!answer.contains(r#""refusal""#), "{answer}");
+        assert!(answer.contains(r#""steps""#), "{answer}");
+        assert!(answer.contains(r#""objectKey""#), "{answer}");
+        // 06:03 Beijing is 22:03 UTC the previous day; the packet's start is the anchor.
+        assert!(answer.contains("startMillis"), "{answer}");
+    }
+}

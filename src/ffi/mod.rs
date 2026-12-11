@@ -109,11 +109,13 @@ mod door_tests {
         serde_json::from_str(&mod_covers_json(&request.to_string())).unwrap()
     }
 
-    const MOD_TEXT: &str = r#"{"policy":[
-        {"minDistance":1000,"dayGoal":5000.0,
-         "validTime":[{"start":"06:00:00","end":"21:00:00"}],
-         "validDate":{"start":"2026-09-15","end":"2026-12-27"}}
-    ]}"#;
+    // The folded consumer shape (fcf0ca4): one policy object, `distanceBandBySex` for the two
+    // bands, `timeWindows` pairs for the spans, `semesterWindows[0]` for the season.
+    const MOD_TEXT: &str = r#"{"policy":{
+        "distanceBandBySex":[[1000,5000.0],[1500,8000.0]],
+        "timeWindows":[["06:00:00","21:00:00"]],
+        "semesterWindows":[["2026-09-15","2026-12-27"]]
+    }}"#;
 
     #[test]
     fn the_two_verdicts_answer_tri_state() {
@@ -140,10 +142,10 @@ mod door_tests {
 
     #[test]
     fn a_malformed_mod_field_is_an_error_and_missing_input_is_named() {
-        let bad_window = covers(json!({ "text": r#"{"policy":[{"validTime":[{"start":"6am","end":"21:00:00"}]}]}"#, "startMillis": 1, "zoneOffsetSeconds": 28800 }));
-        assert_eq!(bad_window["error"], "validTime span is not {\"start\":\"HH:mm:ss\",\"end\":\"HH:mm:ss\"}");
-        let bad_date = covers(json!({ "text": r#"{"policy":[{"validDate":{"start":"2026-9-15","end":"2026-12-27"}}]}"#, "startMillis": 1, "zoneOffsetSeconds": 28800 }));
-        assert!(bad_date["error"].as_str().unwrap().contains("validDate"));
+        let bad_window = covers(json!({ "text": r#"{"policy":{"timeWindows":[["6am","21:00:00"]]}}"#, "startMillis": 1, "zoneOffsetSeconds": 28800 }));
+        assert_eq!(bad_window["error"], "timeWindows span is not [\"HH:mm:ss\",\"HH:mm:ss\"]");
+        let bad_date = covers(json!({ "text": r#"{"policy":{"semesterWindows":[["2026-9-15","2026-12-27"]]}}"#, "startMillis": 1, "zoneOffsetSeconds": 28800 }));
+        assert!(bad_date["error"].as_str().unwrap().contains("semesterWindows"));
         let answer = mod_covers_json(&json!({ "text": MOD_TEXT, "zoneOffsetSeconds": 28800 }).to_string());
         assert_eq!(serde_json::from_str::<serde_json::Value>(&answer).unwrap()["error"], "missing startMillis");
     }
@@ -219,7 +221,7 @@ mod door_tests {
             "stepsPerTenSec": [
                 {"stepsNum": 18, "beginTime": stamp("13:30:00"), "endTime": stamp("13:30:10"), "flag": stamp("13:30:00"), "id": 0, "queueNum": 0},
             ],
-            "speedsPerTenSec": [
+            "speedPerTenSec": [
                 {"distance": 30.5, "beginTime": stamp("13:30:00"), "endTime": stamp("13:30:10"), "flag": stamp("13:30:00"), "id": 0, "queueNum": 0},
             ],
             "complete": true, "unCompleteReason": 0,
