@@ -425,12 +425,12 @@ mod tests {
     use std::cell::RefCell;
 
     /// A client answering a scripted list of bodies in order, recording the URLs it saw.
-    struct MockClient {
+    struct ScriptedClient {
         answers: Vec<Result<(u16, String), String>>,
         seen: RefCell<Vec<String>>,
     }
 
-    impl HttpClient for MockClient {
+    impl HttpClient for ScriptedClient {
         fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
             self.seen.borrow_mut().push(request.url.clone());
             let Some(answer) = self.answers.get(self.seen.borrow().len() - 1) else {
@@ -481,7 +481,7 @@ mod tests {
     fn a_manifest_check_returns_the_whole_ref_list_oldest_first() {
         let hash = mod_hash("Test University Main Campus");
         let manifest = serde_json::json!({ hash.clone(): ["7340b10", "olderref"] }).to_string();
-        let client = MockClient {
+        let client = ScriptedClient {
             answers: vec![Ok((200, manifest))],
             seen: RefCell::new(Vec::new()),
         };
@@ -495,7 +495,7 @@ mod tests {
     fn a_download_walks_manifest_then_file_and_reads_for_you() {
         let hash = mod_hash("Test University Main Campus");
         let manifest = serde_json::json!({ hash.clone(): ["7340b10", "olderref"] }).to_string();
-        let client = MockClient {
+        let client = ScriptedClient {
             answers: vec![Ok((200, manifest)), Ok((200, mod_text()))],
             seen: RefCell::new(Vec::new()),
         };
@@ -512,7 +512,7 @@ mod tests {
 
     #[test]
     fn a_download_at_a_chosen_ref_skips_the_manifest() {
-        let client = MockClient {
+        let client = ScriptedClient {
             answers: vec![Ok((200, mod_text()))],
             seen: RefCell::new(Vec::new()),
         };
@@ -582,7 +582,7 @@ mod tests {
     #[test]
     fn a_school_without_an_entry_is_not_published_not_broken() {
         let manifest = serde_json::json!({"other": ["ref"]}).to_string();
-        let client = MockClient {
+        let client = ScriptedClient {
             answers: vec![Ok((200, manifest))],
             seen: RefCell::new(Vec::new()),
         };
@@ -592,7 +592,7 @@ mod tests {
 
     #[test]
     fn a_manifest_failure_is_its_own_case() {
-        let client = MockClient {
+        let client = ScriptedClient {
             answers: vec![Err("connection reset".to_string())],
             seen: RefCell::new(Vec::new()),
         };
@@ -601,7 +601,7 @@ mod tests {
             Err(ModError::Manifest(_))
         ));
         // A non-2xx manifest is the same case: a 404 body is not a manifest.
-        let client = MockClient {
+        let client = ScriptedClient {
             answers: vec![Ok((404, "gone".to_string()))],
             seen: RefCell::new(Vec::new()),
         };
@@ -615,7 +615,7 @@ mod tests {
     fn a_download_of_an_unparsable_file_is_a_parse_error_not_a_download_error() {
         let hash = mod_hash("Test University Main Campus");
         let manifest = serde_json::json!({ hash.clone(): ["ref"] }).to_string();
-        let client = MockClient {
+        let client = ScriptedClient {
             answers: vec![Ok((200, manifest)), Ok((200, "{\"meta\":{}}".to_string()))],
             seen: RefCell::new(Vec::new()),
         };

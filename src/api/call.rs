@@ -945,12 +945,12 @@ mod tests {
     }
 
     /// A client that records the request and answers with whatever the test handed it.
-    struct MockClient {
+    struct ScriptedClient {
         answer: RefCell<Option<Result<HttpResponse, HttpError>>>,
         seen: RefCell<Vec<HttpRequest>>,
     }
 
-    impl MockClient {
+    impl ScriptedClient {
         fn new(answer: Result<HttpResponse, HttpError>) -> Self {
             Self {
                 answer: RefCell::new(Some(answer)),
@@ -971,13 +971,13 @@ mod tests {
         }
     }
 
-    impl HttpClient for MockClient {
+    impl HttpClient for ScriptedClient {
         fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
             self.seen.borrow_mut().push(request.clone());
             self.answer
                 .borrow_mut()
                 .take()
-                .unwrap_or_else(|| Err(HttpError::Transport("mock was asked twice".into())))
+                .unwrap_or_else(|| Err(HttpError::Transport("scripted client was asked twice".into())))
         }
     }
 
@@ -1373,7 +1373,7 @@ mod tests {
 
     #[test]
     fn a_caller_error_never_reaches_the_client() {
-        let client = MockClient::json("{}");
+        let client = ScriptedClient::json("{}");
         let result = api_call(
             &client,
             &session(),
@@ -1479,7 +1479,7 @@ mod tests {
 
     #[test]
     fn fetch_home_sid_passes_a_refusal_through() {
-        let client = MockClient::new(Ok(HttpResponse {
+        let client = ScriptedClient::new(Ok(HttpResponse {
             status: 401,
             headers: Vec::new(),
             body: r#"{"status":401,"error":"Unauthorized","message":"该用户不存在"}"#
@@ -1499,7 +1499,7 @@ mod tests {
 
     #[test]
     fn login_sends_the_password_body_and_the_basic_header_and_returns_the_session() {
-        let client = MockClient::json(
+        let client = ScriptedClient::json(
             r#"{"error":10000,"message":"成功","data":{"token":"t0ken","uid":14689001,"unid":18402}}"#,
         );
         let anonymous = Session::anonymous(device());
@@ -1547,7 +1547,7 @@ mod tests {
 
     #[test]
     fn a_refused_login_keeps_the_code_and_returns_no_session() {
-        let client = MockClient::json(r#"{"error":10003,"message":"验证码已过期","data":null}"#);
+        let client = ScriptedClient::json(r#"{"error":10003,"message":"验证码已过期","data":null}"#);
         let anonymous = Session::anonymous(device());
         let outcome = login(
             &client,
@@ -1570,7 +1570,7 @@ mod tests {
 
     #[test]
     fn a_login_answer_without_a_token_is_reported_not_defaulted() {
-        let client = MockClient::json(r#"{"error":10000,"message":"成功","data":{"uid":5}}"#);
+        let client = ScriptedClient::json(r#"{"error":10000,"message":"成功","data":{"uid":5}}"#);
         let anonymous = Session::anonymous(device());
         let outcome = login(&client, &anonymous, "a", "b", 1, "uuid-1", None);
         assert!(!outcome.ok());

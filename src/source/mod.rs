@@ -9,9 +9,9 @@
 //! adding "this row is not really an API" to every field of that model.
 //!
 //! What it does share is the transport: [`crate::http::HttpClient`]. That is deliberate and is the
-//! reason this layer can be tested without a network — a mock `HttpClient` answers the request and
-//! the test asserts the shape, which is cheaper and more precise than standing up a local server
-//! and hoping the proxy settings match.
+//! reason this layer can be tested without a network — a scripted `HttpClient` answers the request
+//! and the test asserts the shape, which is cheaper and more precise than standing up a local
+//! server and hoping the proxy settings match.
 //!
 //! ## No clock is read
 //!
@@ -86,11 +86,11 @@ mod tests {
     use crate::http::{HttpClient, HttpError, HttpRequest, HttpResponse};
 
     /// A client that answers with whatever the test set, and records what it was asked.
-    struct MockClient {
+    struct ScriptedClient {
         answer: Result<HttpResponse, HttpError>,
     }
 
-    impl HttpClient for MockClient {
+    impl HttpClient for ScriptedClient {
         fn execute(&self, _request: &HttpRequest) -> Result<HttpResponse, HttpError> {
             match &self.answer {
                 Ok(response) => Ok(response.clone()),
@@ -104,8 +104,8 @@ mod tests {
         }
     }
 
-    fn body(status: u16, text: &str) -> MockClient {
-        MockClient {
+    fn body(status: u16, text: &str) -> ScriptedClient {
+        ScriptedClient {
             answer: Ok(HttpResponse {
                 status,
                 headers: Vec::new(),
@@ -141,7 +141,7 @@ mod tests {
 
     #[test]
     fn a_transport_failure_says_what_went_wrong() {
-        let client = MockClient {
+        let client = ScriptedClient {
             answer: Err(HttpError::Tls("certificate expired".into())),
         };
         let error = fetch_text(&client, &HttpRequest::get("https://x.test")).unwrap_err();

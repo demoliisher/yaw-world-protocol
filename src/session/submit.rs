@@ -945,7 +945,7 @@ mod tests {
             let mut answers = self.answers.borrow_mut();
             if answers.is_empty() {
                 return Err(crate::http::HttpError::Transport(
-                    "mock has no answer left".to_string(),
+                    "scripted client has no answer left".to_string(),
                 ));
             }
             answers.remove(0)
@@ -981,7 +981,7 @@ mod tests {
             "",                                        // OBS PUT (status 200)
             r#"{"error":10000,"message":"成功"}"#,      // save/record
         ]);
-        // The OBS PUT answer is a bare status; the mock returns it as an empty 200 body.
+        // The OBS PUT answer is a bare status; the scripted client returns it as an empty 200 body.
         let outcomes = submit_with(&client, &session(), &stamped()).expect("runs");
         assert_eq!(outcomes.len(), 4);
         assert!(

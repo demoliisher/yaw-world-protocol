@@ -1,4 +1,4 @@
-//! The request pipeline, end to end through the public API and a mock transport.
+//! The request pipeline, end to end through the public API and a scripted transport.
 //!
 //! Every test here stops at the `HttpClient` seam: the assembled request (header table, envelope,
 //! URL) is inspected as `HttpRequest`, and the response half is fed an answer the gateway is
@@ -35,12 +35,12 @@ fn session() -> Session {
 }
 
 /// Records every request and answers from a script.
-struct MockClient {
+struct ScriptedClient {
     answers: RefCell<Vec<Result<HttpResponse, HttpError>>>,
     seen: RefCell<Vec<HttpRequest>>,
 }
 
-impl MockClient {
+impl ScriptedClient {
     fn new(answers: Vec<Result<HttpResponse, HttpError>>) -> Self {
         Self {
             answers: RefCell::new(answers),
@@ -72,12 +72,12 @@ impl MockClient {
     }
 }
 
-impl HttpClient for MockClient {
+impl HttpClient for ScriptedClient {
     fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
         self.seen.borrow_mut().push(request.clone());
         let mut answers = self.answers.borrow_mut();
         if answers.is_empty() {
-            return Err(HttpError::Transport("mock has no answer left".to_string()));
+            return Err(HttpError::Transport("scripted client has no answer left".to_string()));
         }
         answers.remove(0)
     }
@@ -93,7 +93,7 @@ fn header_names(request: &HttpRequest) -> Vec<&str> {
 
 #[test]
 fn a_records_call_goes_out_signed_and_encrypted() {
-    let client = MockClient::json(vec![
+    let client = ScriptedClient::json(vec![
         r#"{"error":10000,"message":"成功","data":[{"rrid":1,"uuid":"u-1","totalDis":6168.0}]}"#,
     ]);
     let result = api::list_records(&client, &session(), 1, 9617, api::call::RECORD_TYPE_ALL);
@@ -123,7 +123,7 @@ fn a_records_call_goes_out_signed_and_encrypted() {
 #[test]
 fn the_login_row_carries_its_body_and_authorization_header() {
     // login answers plain JSON.
-    let client = MockClient::new(vec![
+    let client = ScriptedClient::new(vec![
         Ok(HttpResponse {
             status: 200,
             headers: Vec::new(),
@@ -160,7 +160,7 @@ fn the_login_row_carries_its_body_and_authorization_header() {
 
 #[test]
 fn a_get_row_carries_no_body_and_never_follows_a_redirect() {
-    let client = MockClient::json(vec![
+    let client = ScriptedClient::json(vec![
         r#"{"error":10000,"message":"成功","data":{"uid":12345}}"#,
     ]);
     let result = api::get_user_info(&client, &session());
@@ -207,7 +207,7 @@ fn an_exempt_url_goes_out_in_the_clear() {
 
 #[test]
 fn an_envelope_that_does_not_open_is_reported_rather_than_guessed() {
-    let client = MockClient::new(vec![Ok(HttpResponse {
+    let client = ScriptedClient::new(vec![Ok(HttpResponse {
         status: 200,
         headers: Vec::new(),
         body: br#"{"r":"AAAA","s":"AAAA","v":101}"#.to_vec(),
@@ -222,7 +222,7 @@ fn an_envelope_that_does_not_open_is_reported_rather_than_guessed() {
 
 #[test]
 fn a_transport_failure_is_a_zero_status_result() {
-    let client = MockClient::new(vec![Err(HttpError::Timeout("15s".to_string()))]);
+    let client = ScriptedClient::new(vec![Err(HttpError::Timeout("15s".to_string()))]);
     let result = api::list_records(&client, &session(), 1, 9617, api::call::RECORD_TYPE_ALL);
     assert!(!result.ok());
     assert_eq!(result.status, 0);
@@ -231,7 +231,7 @@ fn a_transport_failure_is_a_zero_status_result() {
 
 #[test]
 fn the_home_page_sid_travels_through_the_pipeline() {
-    let client = MockClient::json(vec![
+    let client = ScriptedClient::json(vec![
         r#"{"error":10000,"message":"成功","data":{"semesterInfoModel":{"sid":9617,"semesterGoal":100000.0}}}"#,
     ]);
     assert_eq!(api::fetch_home_sid(&client, &session()), Ok(9617));
@@ -241,7 +241,7 @@ fn the_home_page_sid_travels_through_the_pipeline() {
         serde_json::from_slice(request.body.as_ref().expect("a body")).expect("envelope json");
     assert_eq!(body["p"], Value::from("101"));
 
-    let missing = MockClient::json(vec![r#"{"error":10000,"message":"成功","data":{}}"#]);
+    let missing = ScriptedClient::json(vec![r#"{"error":10000,"message":"成功","data":{}}"#]);
     match api::fetch_home_sid(&missing, &session()) {
         Err(HomeSidError::Missing(result)) => assert_eq!(result.status, 200),
         other => panic!("expected Missing, got {other:?}"),
@@ -250,7 +250,7 @@ fn the_home_page_sid_travels_through_the_pipeline() {
 
 #[test]
 fn the_ffi_shaped_result_carries_the_same_verdict() {
-    let client = MockClient::json(vec![
+    let client = ScriptedClient::json(vec![
         r#"{"error":10121,"message":"此账号已在其他设备登录"}"#,
     ]);
     let result: ApiResult = api::list_records(&client, &session(), 1, 9617, 1);

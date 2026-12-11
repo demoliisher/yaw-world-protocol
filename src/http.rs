@@ -195,7 +195,8 @@ impl std::fmt::Display for HttpError {
 
 impl std::error::Error for HttpError {}
 
-/// The seam the API pipeline talks to. Tests substitute a mock so no request leaves the process.
+/// The seam the API pipeline talks to. Tests substitute a scripted client so no request leaves the
+/// process.
 pub trait HttpClient {
     fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError>;
 }
