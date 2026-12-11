@@ -288,11 +288,44 @@ pub fn parse_lenient(input: &str) -> Result<serde_json::Value, String> {
     serde_json::from_str(&out).map_err(|error| format!("not valid JSON: {error}"))
 }
 
+/// The rule values the caller captured at run time, quoted as one snapshot object instead of
+/// eight hand-carried scalars: the mods repository's folded policy as the zone parser resolved
+/// it (`selDistance`/`policy`/`selMinRunTimeSeconds`/`timeInterval`/`unqualifiedRate`/
+/// `stepBottom`/`intervalStepModel`/`speedStandard`/`speedTop`/`stepTop`). Absent keys fall
+/// back to the `RunContext` scalars, which stay the wire contract for callers that have not
+/// switched.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RunRuleSnapshot {
+    #[serde(default)]
+    pub sel_distance: Option<i32>,
+    #[serde(default)]
+    pub policy: Option<i32>,
+    #[serde(default)]
+    pub sel_min_run_time_seconds: Option<i32>,
+    #[serde(default)]
+    pub time_interval: Option<i32>,
+    #[serde(default)]
+    pub unqualified_rate: Option<i32>,
+    #[serde(default)]
+    pub step_bottom: Option<f64>,
+    #[serde(default)]
+    pub interval_step_model: Option<i32>,
+    #[serde(default)]
+    pub speed_standard: Option<i32>,
+    #[serde(default)]
+    pub speed_top: Option<f64>,
+    #[serde(default)]
+    pub step_top: Option<i32>,
+}
+
 /// The account and rule facts the door needs that a stored run does not carry on its own — the
 /// caller's `UploadContext` plus the packet-build-time profile facts.
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RunContext {
+    #[serde(default)]
+    pub rules: Option<RunRuleSnapshot>,
     #[serde(default)]
     pub uid: i64,
     /// `SportRecord.unauthorized`, computed from the device's permission state at build time.
@@ -361,25 +394,32 @@ pub fn saved_run_input(
                 .into_iter().flatten().find(|value| *value > 0)
                 .ok_or("missing nowMillis")?;
             let stopped_at = stop_wall_clock_millis(run, started_at, context.now_millis.unwrap_or(0), context.zone_offset_seconds);
-            (
-                StoredUpload {
-                    uuid: uuid.to_string(),
-                    started_at,
-                    stopped_at,
-                    sel_distance: context.sel_distance,
-                    policy: context.policy,
-                    sel_run_time: context.sel_min_run_time_seconds,
-                    time_interval: context.time_interval,
-                    unqualified_rate: context.unqualified_rate,
-                    step_bottom: context.step_bottom,
-                    interval_step_model: context.interval_step_model,
-                    speed_standard: context.speed_standard,
-                    speed_top: context.speed_top,
-                    step_top: context.step_top,
-                    teacher_name: context.teacher_name.clone(),
-                },
-                Some(snapshot_for_caller(started_at, stopped_at, context, uuid)),
-            )
+            // The snapshot rules: an attached `rules` object is the run-time capture, so its
+            // values win; a missing key falls back to the context scalar it replaces. One
+            // mint fills both halves — the door's own snapshot and the caller's persisted copy.
+            let rules = context.rules.as_ref();
+            macro_rules! rule {
+                ($key:ident) => {
+                    rules.and_then(|snapshot| snapshot.$key).unwrap_or(context.$key)
+                };
+            }
+            let minted = StoredUpload {
+                uuid: uuid.to_string(),
+                started_at,
+                stopped_at,
+                sel_distance: rule!(sel_distance),
+                policy: rule!(policy),
+                sel_run_time: rule!(sel_min_run_time_seconds),
+                time_interval: rule!(time_interval),
+                unqualified_rate: rule!(unqualified_rate),
+                step_bottom: rule!(step_bottom),
+                interval_step_model: rule!(interval_step_model),
+                speed_standard: rule!(speed_standard),
+                speed_top: rule!(speed_top),
+                step_top: rule!(step_top),
+                teacher_name: context.teacher_name.clone(),
+            };
+            (StoredUpload { ..minted.clone() }, Some(minted))
         }
     };
 
@@ -502,26 +542,6 @@ pub fn saved_run_input(
         "stepTop": snapshot.step_top,
     });
     Ok((report_input, minted))
-}
-
-/// The minted snapshot in the caller's own document shape, so a retry persists and reuses it.
-fn snapshot_for_caller(started_at: i64, stopped_at: i64, context: &RunContext, uuid: &str) -> StoredUpload {
-    StoredUpload {
-        uuid: uuid.to_string(),
-        started_at,
-        stopped_at,
-        sel_distance: context.sel_distance,
-        policy: context.policy,
-        sel_run_time: context.sel_min_run_time_seconds,
-        time_interval: context.time_interval,
-        unqualified_rate: context.unqualified_rate,
-        step_bottom: context.step_bottom,
-        interval_step_model: context.interval_step_model,
-        speed_standard: context.speed_standard,
-        speed_top: context.speed_top,
-        step_top: context.step_top,
-        teacher_name: context.teacher_name.clone(),
-    }
 }
 
 #[cfg(test)]
@@ -653,6 +673,37 @@ mod tests {
         assert_eq!(snapshot.sel_distance, 1500);
         assert_eq!(snapshot.policy, 0);
         assert_eq!(snapshot.time_interval, 30);
+    }
+
+    /// The `rules` snapshot wins over the hand-carried context scalars key by key; a key the
+    /// snapshot omits falls back to the scalar it replaced, so old callers stay on the wire.
+    #[test]
+    fn the_rules_snapshot_wins_and_falls_back_key_by_key() {
+        let mut run = run_doc();
+        run.as_object_mut().unwrap().remove("upload");
+        run["calibratedStartEpochMillis"] = json!(0i64);
+        run["stoppedAtEpochMillis"] = json!(0i64);
+        let mut context = context();
+        context["uuid"] = json!("fresh-uuid");
+        context["nowMillis"] = json!(stamp("14:20:00"));
+        context["rules"] = json!({
+            "timeInterval": 30, "unqualifiedRate": 25, "stepBottom": 55.0,
+            "speedStandard": 800, "speedTop": 2.5,
+        });
+        let run_doc: StoredRun = serde_json::from_value(run).unwrap();
+        let ctx: RunContext = serde_json::from_value(context).unwrap();
+        let (_, minted) = saved_run_input(&run_doc, &ctx).unwrap();
+        let snapshot = minted.expect("a minted snapshot");
+        // Snapshot-captured values.
+        assert_eq!(snapshot.unqualified_rate, 25);
+        assert_eq!(snapshot.step_bottom, 55.0);
+        assert_eq!(snapshot.speed_standard, 800);
+        assert_eq!(snapshot.speed_top, 2.5);
+        // Keys the snapshot omits fall back to the context scalars.
+        assert_eq!(snapshot.sel_distance, 1500);
+        assert_eq!(snapshot.policy, 0);
+        assert_eq!(snapshot.time_interval, 30);
+        assert_eq!(snapshot.step_top, 300);
     }
 
     /// The legacy stop fallback's guards: an implausible `endedAt` falls back to
