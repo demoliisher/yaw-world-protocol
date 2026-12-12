@@ -1,10 +1,9 @@
 //! Stamps `CORE_VERSION` = `<package version>+<12 hex of the core source hash>`.
 //!
-//! Why the source hash: the `libyaw_world_protocol.so` is checked into
-//! `app/src/main/jniLibs/` and no Gradle task ever compiles it, so the crate version
-//! alone cannot tell an APK built today from one built five source edits ago. This string
-//! pins the source those bytes came from, and `NativeCore` reads it
-//! back at runtime (`expectedCoreVersion` / `assertCoreVersion`).
+//! Why the source hash: the Android client's Gradle build compiles this crate with cargo-ndk on
+//! every package, so the crate version alone cannot tell which source tree an APK's library
+//! came from. This string names that source; the client's `NativeCore.version()` reads it back
+//! at runtime and logs it at launch.
 
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
@@ -24,10 +23,10 @@ fn main() {
             .unwrap_or_else(|e| panic!("build.rs: cannot read {}: {e}", rel));
         // Line endings are **not** part of the source. A checkout with `core.autocrlf=true`
         // (Windows) has CRLF on disk, one with `false` has LF, and both are the same commit. Hashing
-        // the raw bytes would make `CORE_VERSION` — and therefore the startup check in
-        // `NativeCore.assertCoreVersion` — depend on how the tree happened to be checked out, so a
-        // `.so` built on Windows would refuse to start against a pin computed on Linux. Normalise
-        // first; the digest then describes the source, which is what the string claims to describe.
+        // the raw bytes would make `CORE_VERSION` — the version `NativeCore.version()` reports —
+        // depend on how the tree happened to be checked out, so one commit would name itself
+        // differently on Windows and on Linux. Normalise first; the digest then describes the
+        // source, which is what the string claims to describe.
         let normalized = normalize_line_endings(bytes);
         // Path, separator, length, bytes: a rename or a byte swap changes the digest, so two
         // different trees cannot hash to the same value by reordering files.

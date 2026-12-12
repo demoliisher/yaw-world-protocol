@@ -31,8 +31,9 @@ Rust 1.88+ (stable). Tests:
 cargo test
 ```
 
-The JNI surface compiles behind the `jni-bridge` feature; the Android client builds it with
-`cargo ndk` (see the app repository's docs for the full flow).
+The JNI surface compiles behind the `jni-bridge` feature; the Android client's Gradle build
+compiles it with cargo-ndk whenever it packages an APK (see the app repository's docs for the
+full flow).
 
 ## Data sources
 
