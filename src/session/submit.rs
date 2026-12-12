@@ -568,8 +568,20 @@ pub const SIGNATURE_REJECTED_MESSAGE: &str = "验证签名失败";
 /// The `data` member is either the object `{signedUrl, actualSignedRequestHeaders}` the Dart
 /// side decodes or a bare URL string; the object is the one a `Put` needs headers for, and a
 /// bare string is accepted with an empty header table because the official codec does the same.
+/// The server also double-encodes: `data` can be a JSON *string* whose text is one of the two
+/// shapes above (observed live 2026-12-12), so a string value is decoded once more before the
+/// shapes are told apart — handing the inner text to ureq as-is fails its URI check.
 fn parse_ticket(data_json: Option<&str>) -> Option<Ticket> {
     let data: serde_json::Value = serde_json::from_str(data_json?).ok()?;
+    let data = if let Some(text) = data.as_str() {
+        match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(inner @ serde_json::Value::Object(_)) => inner,
+            // A plain URL string (or anything that does not re-parse): keep the text.
+            _ => serde_json::Value::String(text.to_string()),
+        }
+    } else {
+        data
+    };
     if let Some(url) = data.as_str() {
         return Some(Ticket {
             signed_url: url.to_string(),
@@ -1005,6 +1017,26 @@ mod tests {
         assert!(names[1].starts_with("obs/temporary/url"), "{names:?}");
         assert_eq!(client.seen.borrow()[2].url, "https://obs.example.test/put");
         assert!(names[3].starts_with("v70260/runnings/save/record"), "{names:?}");
+    }
+
+    #[test]
+    fn a_double_encoded_ticket_data_still_yields_the_signed_url() {
+        // The live server (2026-12-12) wraps the ticket object in one more JSON encoding: the
+        // `data` member is a *string* whose text is the ticket JSON. One `from_str` lands on
+        // `Value::String`; decoding again must find the object, or the quoted text goes to the
+        // PUT as the URL and ureq answers `invalid uri character`.
+        let double_encoded = serde_json::to_string(&serde_json::json!({
+            "signedUrl": "https://obs.example.test/put",
+            "actualSignedRequestHeaders": {"Content-Type": "text/plain"},
+        }))
+        .expect("inner json");
+        let data_json = serde_json::to_string(&double_encoded).expect("outer json");
+        let ticket = parse_ticket(Some(&data_json)).expect("parses");
+        assert_eq!(ticket.signed_url, "https://obs.example.test/put");
+        assert_eq!(
+            ticket.headers,
+            vec![("Content-Type".to_string(), "text/plain".to_string())]
+        );
     }
 
     #[test]
